@@ -152,6 +152,30 @@
         '....SSSS....', '.....ss.....', '............', '............',
       ],
     },
+    bone: {
+      w: 12, h: 12, p: { B: '#f8fafc', b: '#cbd5e1', d: '#64748b' },
+      rows: [
+        '............', '..BB....BB..', '.BbBB..BBbB.', 'dBBBBBBBBBBd',
+        'dBBBBBBBBBBd', '.BbBB..BBbB.', '..BB....BB..', '............',
+        '............', '............', '............', '............',
+      ],
+    },
+    worm: {
+      w: 12, h: 12, p: { W: '#f9a8d4', w: '#be185d', d: '#831843' },
+      rows: [
+        '............', '..WWW.......', '.W...W......', '.W...WWWWW..',
+        '..WWW....W..', '.......W.W..', '.......WW...', '............',
+        '............', '............', '............', '............',
+      ],
+    },
+    dung: {
+      w: 12, h: 12, p: { D: '#a16207', d: '#713f12', l: '#d97706' },
+      rows: [
+        '............', '....dddd....', '...dDDDDd...', '..dDlDDDDd..',
+        '.dDDlDDDDDd.', '.dDDDDlDDDd.', '.dDdDDDDdDd.', '..ddddddddd.',
+        '............', '............', '............', '............',
+      ],
+    },
   };
 
   function pixelSvg(name, size = 24) {
@@ -174,7 +198,8 @@
 
   const TOOL_ICON = { hammer: 'hammer', rod: 'rod', hoe: 'hoe', sword: 'sword' };
   const ICON_FOR_ITEM = {
-    stone: 'gem', iron: 'ingot', mithril: 'gem', charm: 'potion', dragon_scale: 'scale',
+    stone: 'gem', iron: 'ingot', mithril: 'gem', charm: 'potion', dragon_scale: 'scale', monster_bone: 'bone',
+    bait: 'worm', monster_dung: 'dung', potion: 'potion',
     carp: 'fish', salmon: 'fish', golden_carp: 'fish', deep_tuna: 'fish', treasure_box: 'chest',
     wheat: 'apple', pumpkin: 'apple', golden_apple: 'apple', mandrake: 'apple',
   };
@@ -203,6 +228,11 @@
     feed: [],
     cooldownUntil: 0,
     sellKind: 'item',
+    oddsTool: null,
+    actJob: null,
+    farm: null,
+    clicker: null,
+    fishing: false,
     busy: false,
   };
 
@@ -272,6 +302,10 @@
     store.token = '';
     localStorage.removeItem(TOKEN_KEY);
     state.user = null;
+    state.actJob = null;
+    state.farm = null;
+    state.clicker = null;
+    if (document.body) delete document.body.dataset.job;
   }
 
   /* ══════════════════════════════════════════════ 인증 */
@@ -337,9 +371,18 @@
   }
 
   /* ══════════════════════════════════════════════ 게임 진입 */
+  function setTheme(job) {
+    if (job) document.body.dataset.job = job;
+    else delete document.body.dataset.job;
+  }
+
   function enterGame(user) {
     state.user = user;
     state.feed = [];
+    state.actJob = null;
+    state.farm = null;
+    state.clicker = null;
+    setTheme(user.job);
     $('#screen-auth').classList.add('hidden');
     $('#screen-game').classList.remove('hidden');
     switchTab('act');
@@ -350,8 +393,10 @@
 
   function applyUser(user) {
     state.user = user;
+    setTheme(user.job);
     renderHeader();
-    renderAct();
+    if (state.actJob !== user.job) renderAct();
+    else refreshAct();
     renderForge();
     if (state.tab === 'market') {
       if (state.marketTab === 'quests' && state.quests) renderQuests();
@@ -383,11 +428,18 @@
     $('#onlineCount').textContent = u.online;
     const eq = myTool();
     $('#toolChip').textContent = `${job.tool_name} +${eq ? eq.level : 0}`;
+    const forgeLabel = document.querySelector('[data-tab="forge"] .tab-label');
+    if (forgeLabel) forgeLabel.textContent = u.job === 'blacksmith' ? '강화·제작' : '장비';
   }
 
   /* ══════════════════════════════════════════════ 탭 */
   function switchTab(tab) {
     state.tab = tab;
+    // 낚시 중에 다른 탭으로 가면 줄다리기를 접는다(미끼는 아직 안 씀).
+    if (tab !== 'act' && state.fishing) {
+      state.fishing = false;
+      state.fish = null;
+    }
     $$('.tabpanel').forEach((p) => p.classList.add('hidden'));
     $('#tab-' + tab).classList.remove('hidden');
     $$('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -397,6 +449,7 @@
       if (state.marketTab === 'shop') loadShop();
     }
     if (tab === 'rank') loadRankings();
+    if (tab === 'act') renderAct();
     refreshUser();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -427,24 +480,722 @@
     return Array.from({ length: 10 }, (_, i) => `<i class="${i < level ? 'on' : ''}"></i>`).join('');
   }
 
+  function invQty(key) {
+    const row = (state.user.inventory || []).find((i) => i.key === key);
+    return row ? row.qty : 0;
+  }
+
   function renderAct() {
     const u = state.user;
     if (!u) return;
+    state.actJob = u.job;
     const job = state.config.jobs[u.job];
     const tool = myTool();
     const level = tool ? tool.level : 0;
-    const toolKey = TOOL_ICON[job.tool];
-    $('#actToolIcon').innerHTML = pixelSvg(toolKey, 46);
+    $('#actToolIcon').innerHTML = pixelSvg(TOOL_ICON[job.tool], 46);
     $('#actPips').innerHTML = pips(level);
     $('#actEyebrow').textContent = `${job.name} · ${job.tool_name}`;
     $('#actToolName').innerHTML = `${esc(job.tool_name)} <span class="plus">+${level}</span>`;
     $('#actDesc').textContent = job.desc;
     $('#actionLabel').textContent = job.action;
     $('#actionIcon').innerHTML = pixelSvg(job.tool === 'hammer' ? 'pickaxe' : job.tool, 30);
+    $('#actControls').classList.toggle('hidden', u.job === 'farmer' || u.job === 'warrior');
+    if (u.job === 'warrior') initClicker();
+    renderGamePanel(u);
+    if (u.job === 'farmer') loadFarm();
+    renderStage(u);
+    renderSupplyBar(u);
+    renderJobPanel(u);
     renderOdds();
     renderInventory();
     renderFeed();
     updateCooldownUI();
+  }
+
+  /** 같은 직업에서 수치만 바뀐 경우 — 미니게임 DOM은 건드리지 않는다. */
+  function refreshAct() {
+    const u = state.user;
+    if (!u) return;
+    const job = state.config.jobs[u.job];
+    const tool = myTool();
+    const level = tool ? tool.level : 0;
+    $('#actPips').innerHTML = pips(level);
+    $('#actToolName').innerHTML = `${esc(job.tool_name)} <span class="plus">+${level}</span>`;
+    renderSupplyBar(u);
+    renderJobPanel(u);
+    renderOdds();
+    renderInventory();
+    renderFeed();
+    updateCooldownUI();
+  }
+
+  /* ────────────── 직업별 무대 ────────────── */
+  const MONSTER_EMOJI = { slime: '🟢', goblin: '👺', orc: '👹', golem: '🗿', dragon: '🐉' };
+
+  function renderStage(u) {
+    const el = $('#stage');
+    if (!el) return;
+    const level = u.equipped_level || 0;
+    if (u.job === 'blacksmith') {
+      el.className = 'stage smith';
+      el.innerHTML = `<div class="stage-inner">
+        <span class="stage-prop forge" style="left:18px;bottom:12px">🔥</span>
+        <i class="spark a"></i><i class="spark b"></i>
+        <span class="stage-prop anvil">${pixelSvg('anvil', 58)}</span>
+        <span class="stage-cap">용광로 · 모루 — 캔 광석을 벼린다</span>
+        <span class="stage-tag">🔨 망치 +${level}</span>
+      </div>`;
+      return;
+    }
+    if (u.job === 'fisher') {
+      el.className = 'stage fisher';
+      el.innerHTML = `<div class="stage-inner"><div class="waves"></div>
+        <span class="stage-prop fish" style="left:24px;bottom:52px">🐟</span>
+        <span class="stage-prop rod">${pixelSvg('rod', 46)}</span>
+        <span class="stage-cap">심해 부두 · 물고기가 당긴다</span>
+        <span class="stage-tag">🎣 낚싯대 +${level}</span>
+      </div>`;
+      return;
+    }
+    if (u.job === 'farmer') {
+      el.className = 'stage farmer';
+      el.innerHTML = `<div class="stage-inner"><div class="soil"></div>
+        <span class="stage-prop sprout" style="left:18px;bottom:64px">🌱</span>
+        <span class="stage-prop sprout" style="left:58px;bottom:82px">🌾</span>
+        <span class="stage-prop sprout" style="left:104px;bottom:58px">🌱</span>
+        <span class="stage-cap">햇살 농장 · 밭을 가꾸면 알아서 자란다</span>
+        <span class="stage-tag">🌾 호미 +${level}</span>
+      </div>`;
+      return;
+    }
+    const m = state.clicker && state.clicker.monster;
+    el.className = 'stage warrior';
+    el.innerHTML = `<div class="stage-inner">
+      <span class="stage-prop monster">${m ? (MONSTER_EMOJI[m.key] || '👹') : '🕯️'}</span>
+      <span class="stage-cap">던전 B1 · ${m ? esc(m.name) : '몬스터 탐색 중'}</span>
+      <span class="stage-tag">⚔️ 검 +${level}</span>
+    </div>`;
+  }
+
+  /* ────────────── 소모 자원 바 ────────────── */
+  function renderSupplyBar(u) {
+    const el = $('#supplyBar');
+    if (!el) return;
+    const s = u.supply;
+    if (!s) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    const low = s.qty < 1;
+    el.classList.remove('hidden');
+    el.classList.toggle('low', low);
+    el.innerHTML = `
+      <span class="sup-ico">${s.icon}</span>
+      <div class="sup-main">
+        <b>${esc(s.name)}</b>
+        <small>${low ? esc(s.hint) : '활동·사냥 1회에 1개 소모'}</small>
+        ${low ? `<div class="supply-actions">
+          <button class="mini-btn" type="button" id="supQuest">의뢰 올리기</button>
+          <button class="mini-btn" type="button" id="supMarket">장터 가기</button>
+        </div>` : ''}
+      </div>
+      <span class="sup-qty">${fmt(s.qty)}개</span>`;
+    if (low) {
+      const meta = state.config.items[s.key] || {};
+      $('#supQuest').onclick = () => openQuestForm({ item_key: s.key, qty: 5 });
+      $('#supMarket').onclick = () => jumpToMarket(meta.group || 'all');
+    }
+  }
+
+  /* ────────────── 직업별 미니게임 틀 ────────────── */
+  function renderGamePanel(u) {
+    const panel = $('#gamePanel');
+    if (!panel) return;
+    if (u.job === 'blacksmith') {
+      stopGauge();
+      panel.innerHTML = `<div class="panel">
+        <div class="panel-head"><h3>⛏ 타이밍 채굴</h3><span class="muted small">가운데 PERFECT</span></div>
+        <div class="gauge-wrap">
+          <div class="gauge">
+            <div class="zone miss"></div><div class="zone good"></div>
+            <div class="zone perfect"></div><div class="zone good r"></div><div class="zone miss r"></div>
+            <i class="gauge-needle" id="gaugeNeedle"></i>
+          </div>
+          <div class="gauge-legend"><span>MISS</span><span>GOOD</span><b>PERFECT</b><span>GOOD</span><span>MISS</span></div>
+          <div class="grade-flash" id="gradeFlash"></div>
+        </div>
+      </div>`;
+      startGauge();
+      return;
+    }
+    if (u.job === 'fisher') {
+      panel.innerHTML = `<div class="panel tug">
+        <div class="panel-head"><h3>🎣 줄다리기 낚시</h3><span class="muted small">반대로 당겨라 · 3라운드</span></div>
+        <div class="tug-prompt" id="tugPrompt"><span class="tug-fish">🐟</span><b>낚시 시작!</b><small>물고기가 당기는 반대 방향을 누르세요</small></div>
+        <div class="tug-bar" id="tugBar"><i></i></div>
+        <div class="tug-btns">
+          <button type="button" id="tugLeft" ${state.fishing ? '' : 'disabled'}>◀ 왼쪽</button>
+          <button type="button" id="tugRight" ${state.fishing ? '' : 'disabled'}>오른쪽 ▶</button>
+        </div>
+        <div class="tug-score" id="tugScore">라운드 0/3 · 성공 0</div>
+        <div class="tug-flash" id="tugFlash"></div>
+      </div>`;
+      $('#tugLeft').onclick = () => answerTug('left');
+      $('#tugRight').onclick = () => answerTug('right');
+      if (state.fish) runFishRound();
+      return;
+    }
+    if (u.job === 'farmer') {
+      if (state.farm) renderFarm();
+      else panel.innerHTML = '<div class="panel"><p class="empty">밭을 불러오는 중…</p></div>';
+      return;
+    }
+    if (u.job === 'warrior') renderClicker();
+  }
+
+  /* ────────────── 🔨 대장장이: 타이밍 게이지 ────────────── */
+  let gaugeRAF = null;
+  let gaugePos = 50;
+  let gaugeDir = 1;
+
+  function startGauge() {
+    stopGauge();
+    const tick = () => {
+      if (state.actJob !== 'blacksmith' || state.tab !== 'act') return;
+      const needle = $('#gaugeNeedle');
+      if (!needle) return;
+      gaugePos += gaugeDir * 1.7;
+      if (gaugePos >= 100) { gaugePos = 100; gaugeDir = -1; }
+      if (gaugePos <= 0) { gaugePos = 0; gaugeDir = 1; }
+      needle.style.left = gaugePos + '%';
+      gaugeRAF = requestAnimationFrame(tick);
+    };
+    gaugeRAF = requestAnimationFrame(tick);
+  }
+
+  function stopGauge() {
+    if (gaugeRAF) cancelAnimationFrame(gaugeRAF);
+    gaugeRAF = null;
+  }
+
+  function gaugeGrade() {
+    const d = Math.abs(gaugePos - 50);
+    if (d <= 6) return 'perfect';
+    if (d <= 26) return 'good';
+    return 'miss';
+  }
+
+  /* ────────────── 🎣 낚시꾼: 줄다리기 ────────────── */
+  function startFishing() {
+    if (state.fishing || !state.user) return;
+    const s = state.user.supply;
+    if (s && s.qty < 1) { toast(esc(s.hint), 'bad'); return; }
+    state.fishing = true;
+    state.fish = { round: 0, hits: 0, answered: false, dir: 'left' };
+    renderGamePanel(state.user);
+    updateCooldownUI();
+    nextFishRound();
+  }
+
+  function nextFishRound() {
+    const f = state.fish;
+    if (!f) return;
+    if (f.round >= 3) { finishFishing(); return; }
+    f.round += 1;
+    f.answered = false;
+    f.dir = Math.random() < 0.5 ? 'left' : 'right';
+    const prompt = $('#tugPrompt');
+    if (prompt) {
+      prompt.innerHTML = `<span class="tug-fish ${f.dir}">🐟</span><b>${f.dir === 'left' ? '◀ 왼쪽으로 당긴다!' : '오른쪽으로 당긴다! ▶'}</b><small>반대 방향을 눌러라!</small>`;
+    }
+    const flash = $('#tugFlash');
+    if (flash) { flash.className = 'tug-flash'; flash.textContent = ''; }
+    runFishRound();
+    updateFishScore();
+  }
+
+  function runFishRound() {
+    const f = state.fish;
+    if (!f) return;
+    const round = f.round;
+    const bar = $('#tugBar > i');
+    if (bar) bar.style.width = '100%';
+    const t0 = performance.now();
+    const limit = 1800;
+    const tick = (t) => {
+      if (!state.fish || state.fish !== f || f.round !== round || f.answered) return;
+      const p = Math.min(1, (t - t0) / limit);
+      if (bar) bar.style.width = (100 - p * 100) + '%';
+      if (p >= 1) { f.answered = true; endFishRound(false); return; }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  function answerTug(side) {
+    const f = state.fish;
+    if (!f || f.answered) return;
+    const correct = (f.dir === 'left' && side === 'right') || (f.dir === 'right' && side === 'left');
+    f.answered = true;
+    if (correct) f.hits += 1;
+    endFishRound(correct);
+  }
+
+  function endFishRound(ok) {
+    const flash = $('#tugFlash');
+    if (flash) {
+      flash.className = 'tug-flash ' + (ok ? 'ok' : 'no');
+      flash.textContent = ok ? '좋아! 반대로 당겼다' : '놓쳤다…';
+    }
+    updateFishScore();
+    const round = state.fish ? state.fish.round : 3;
+    setTimeout(() => {
+      if (!state.fish || state.fish.round !== round) return;
+      if (state.fish.round >= 3) finishFishing();
+      else nextFishRound();
+    }, 420);
+  }
+
+  function updateFishScore() {
+    const f = state.fish;
+    const el = $('#tugScore');
+    if (el && f) el.textContent = `라운드 ${Math.min(3, f.round)}/3 · 성공 ${f.hits}`;
+  }
+
+  async function finishFishing() {
+    const f = state.fish;
+    const hits = f ? f.hits : 0;
+    state.fish = null;
+    state.fishing = false;
+    const flash = $('#tugFlash');
+    if (flash) {
+      flash.className = 'tug-flash ' + (hits >= 2 ? 'ok' : 'no');
+      flash.textContent = hits === 3 ? '완벽한 줄다리기! 대어가 걸렸다!' : hits === 0 ? '물고기를 놓쳤다…' : `성공 ${hits}/3`;
+    }
+    const left = $('#tugLeft'); const right = $('#tugRight');
+    if (left) left.disabled = true;
+    if (right) right.disabled = true;
+    await runAction({ hits });
+  }
+
+  /* ────────────── 🌾 농부: 방치형 농장 ────────────── */
+  let farmTimer = null;
+
+  function farmNow() { return Date.now() + (state.farmOffset || 0); }
+
+  function countdownText(ms) {
+    const sec = Math.max(0, Math.ceil(ms / 1000));
+    return sec <= 0 ? '수확 가능! ✨' : `${sec}s 남음`;
+  }
+
+  async function loadFarm() {
+    if (!state.user || state.user.job !== 'farmer') return;
+    try {
+      const data = await api('/farm');
+      state.farm = data.farm;
+      state.farmOffset = (data.now || Date.now()) - Date.now();
+      renderFarm();
+    } catch (e) { toast(esc(e.message), 'bad'); }
+  }
+
+  function renderFarm() {
+    const farm = state.farm;
+    if (!farm || !state.user || state.user.job !== 'farmer') return;
+    const panel = $('#gamePanel');
+    const plots = farm.plots.map((p) => {
+      if (!p.crop) {
+        const opts = farm.crops.filter((c) => c.unlocked)
+          .map((c) => `<option value="${c.key}">${c.icon} ${esc(c.name)} (${c.grow_sec}s)</option>`).join('');
+        return `<div class="plot empty">
+          <div class="plot-top">밭 ${p.plot + 1} · 비어 있음</div>
+          <select class="plot-crop" data-plot-sel="${p.plot}">${opts}</select>
+          <button class="mini-btn" type="button" data-plant="${p.plot}">💩 심기</button>
+        </div>`;
+      }
+      return `<div class="plot ${p.ready ? 'ripe' : ''}">
+        <div class="plot-top">밭 ${p.plot + 1}</div>
+        <div class="plot-crop-name">${p.icon} ${esc(p.name)}</div>
+        <div class="plot-time" data-ready-at="${p.ready_at}">${countdownText(p.ready_at - farmNow())}</div>
+        <button class="mini-btn" type="button" data-harvest="${p.plot}" ${p.ready ? '' : 'disabled'}>수확</button>
+      </div>`;
+    }).join('');
+    const unlockBtns = farm.crops.filter((c) => !c.unlocked)
+      .map((c) => `<button class="mini-btn" type="button" data-unlock="${c.key}" ${state.user.coins < c.unlock_cost ? 'disabled' : ''}>${c.icon} ${esc(c.name)} 해금 ${fmt(c.unlock_cost)}🪙</button>`)
+      .join('') || '<span class="muted small">모든 작물 해금 완료</span>';
+    const expandBtn = farm.expand
+      ? `<button class="mini-btn" type="button" id="expandBtn" ${state.user.coins < farm.expand.cost ? 'disabled' : ''}>밭 확장 ${farm.expand.plots}칸 · ${fmt(farm.expand.cost)}🪙</button>`
+      : '<span class="muted small">밭 최대 6칸</span>';
+    panel.innerHTML = `<div class="panel">
+      <div class="farm-head">
+        <div><b>🌾 내 농장</b><div class="seed-count">💩 비료 ${fmt(farm.dung)} · 🪱 미끼 ${fmt(farm.bait)}</div></div>
+        <button class="mini-btn" type="button" id="harvestAllBtn">다 자란 밭 모두 수확</button>
+      </div>
+      <div class="farm-plots">${plots}</div>
+      <div class="farm-upgrades">${expandBtn}${unlockBtns}</div>
+      <p class="muted small">밭마다 비료 1개를 쓰고 심으면 앱을 닫아도 시간이 흘러 자랍니다. 수확하면 작물과 함께 확률적으로 미끼도 나옵니다.</p>
+    </div>`;
+    if ($('#harvestAllBtn')) $('#harvestAllBtn').onclick = () => harvestFarm(null);
+    $$('[data-plant]', panel).forEach((b) => {
+      b.onclick = () => {
+        const sel = panel.querySelector(`select[data-plot-sel="${b.dataset.plant}"]`);
+        plantFarm(Number(b.dataset.plant), sel ? sel.value : 'wheat');
+      };
+    });
+    $$('[data-harvest]', panel).forEach((b) => { b.onclick = () => harvestFarm(Number(b.dataset.harvest)); });
+    $$('[data-unlock]', panel).forEach((b) => { b.onclick = () => unlockCrop(b.dataset.unlock); });
+    if ($('#expandBtn')) $('#expandBtn').onclick = expandFarm;
+    startFarmTicker();
+  }
+
+  function startFarmTicker() {
+    if (farmTimer) return;
+    farmTimer = setInterval(() => {
+      if (!state.user || state.user.job !== 'farmer' || state.tab !== 'act') return;
+      const now = farmNow();
+      $$('[data-ready-at]').forEach((el) => {
+        const readyAt = Number(el.dataset.readyAt);
+        const left = readyAt - now;
+        el.textContent = countdownText(left);
+        const plot = el.closest('.plot');
+        if (left <= 0 && plot) {
+          plot.classList.add('ripe');
+          const btn = plot.querySelector('[data-harvest]');
+          if (btn) btn.disabled = false;
+        }
+      });
+    }, 500);
+  }
+
+  async function plantFarm(plot, crop) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/farm/plant', { method: 'POST', body: { plot, crop } });
+      applyUser(data.user);
+      state.farm = null;
+      await loadFarm();
+      toast(`${data.planted.icon} ${esc(data.planted.name)} 심기 완료 · ${data.planted.grow_sec}초`, 'good');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function harvestFarm(plot) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/farm/harvest', { method: 'POST', body: plot == null ? {} : { plot } });
+      applyUser(data.user);
+      state.farm = null;
+      await loadFarm();
+      const parts = (data.harvested || []).map((h) => `${h.icon} ${h.qty}`).join(' · ');
+      toast(`수확! ${parts}${data.bait ? ` · 🪱 ${data.bait}` : ''}`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function expandFarm() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/farm/expand', { method: 'POST', body: {} });
+      applyUser(data.user);
+      state.farm = null;
+      await loadFarm();
+      toast(`밭을 ${data.expanded.plots}칸으로 넓혔습니다`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function unlockCrop(crop) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/farm/unlock', { method: 'POST', body: { crop } });
+      applyUser(data.user);
+      state.farm = null;
+      await loadFarm();
+      toast(`${data.unlocked.icon} ${esc(data.unlocked.name)} 해금!`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  /* ────────────── ⚔️ 용사: 던전 클리커 ────────────── */
+  const TICK_MS = 250;
+
+  function monsterPool() {
+    const monsters = state.config.monsters || [];
+    const odds = state.user.odds || [];
+    const pool = odds.map((o) => {
+      const m = monsters.find((x) => x.name === o.name);
+      return m ? { ...m, chance: o.chance } : null;
+    }).filter(Boolean);
+    return pool.length ? pool : monsters.slice(0, 1);
+  }
+
+  function pickMonster() {
+    const pool = monsterPool();
+    const total = pool.reduce((s, m) => s + (m.chance || 1), 0) || 1;
+    let r = Math.random() * total;
+    for (const m of pool) { r -= (m.chance || 1); if (r < 0) return m; }
+    return pool[pool.length - 1];
+  }
+
+  function initClicker() {
+    if (state.clicker && state.clicker.stunTimer) clearInterval(state.clicker.stunTimer);
+    const w = state.config.warrior || {};
+    const level = state.user.equipped_level || 0;
+    const wmax = (w.hp_base || 100) + level * (w.hp_per_level || 10);
+    state.clicker = { monster: null, hp: 0, maxHp: 0, whp: wmax, wmax, kills: 0, hits: 0, stunned: false, stunTimer: null };
+    spawnMonster();
+  }
+
+  function spawnMonster() {
+    if (!state.clicker || !state.user || state.user.job !== 'warrior') return;
+    const m = pickMonster();
+    if (!m) return;
+    state.clicker.monster = m;
+    state.clicker.maxHp = m.hp;
+    state.clicker.hp = m.hp;
+    renderClicker();
+    renderStage(state.user);
+  }
+
+  function renderClicker() {
+    const c = state.clicker;
+    if (!c || !c.monster) return;
+    const m = c.monster;
+    const dmg = 5 + (state.user.equipped_level || 0) * 3;
+    const drops = state.config.hunt_drops || {};
+    const w = state.config.warrior || {};
+    const panel = $('#gamePanel');
+    panel.innerHTML = `<div class="panel clicker">
+      <div class="clicker-top"><span>⚔️ 던전 B1</span><span>공격력 ${dmg} · 처치 ${c.kills}</span></div>
+      <div class="w-hp">
+        <span class="w-label">❤️ 용사 HP</span>
+        <div class="hpbar warrior"><i id="whpFill"></i></div>
+        <span class="w-text" id="whpText"></span>
+        <button class="mini-btn" type="button" id="healBtn">🧪 회복</button>
+      </div>
+      <div class="mon-wrap">
+        <button class="monster-hit" type="button" id="monsterHit" aria-label="몬스터 공격">
+          <div class="mon-body">${MONSTER_EMOJI[m.key] || '👹'}</div>
+          <div class="mon-name">${esc(m.name)} <span class="risk ${esc(m.risk)}">${esc(m.risk)}</span></div>
+          <div class="hpbar"><i id="hpFill" style="width:100%"></i></div>
+          <div class="hp-text" id="hpText">${c.hp} / ${c.maxHp}</div>
+        </button>
+        <div class="stun-overlay hidden" id="stunOverlay">
+          <b>😵 기절했다!</b>
+          <small id="stunTimer">${Math.round((w.stun_ms || 5000) / 1000)}초 후 회복…</small>
+          <button class="btn gold small" type="button" id="stunPotion">🧪 포션으로 즉시 회복</button>
+        </div>
+      </div>
+      <div class="drop-badges">
+        <span>💩 배설물 ${Math.round((drops.dung || 0) * 100)}%</span>
+        <span>🦴 마수 뼈</span>
+        <span>🐉 용의 비늘</span>
+        <span>🧪 포션 1 소모</span>
+      </div>
+      <p class="muted small">몬스터를 연타해 HP를 0으로 만들면 포션 1개를 쓰고 사냥이 성사됩니다. ${w.counter_every || 3}타렸다 반격하니 HP를 보세요. 기절하면 몬스터가 천천히 회복됩니다.</p>
+    </div>`;
+    $('#monsterHit').onclick = (e) => attackMonster(e, dmg);
+    $('#healBtn').onclick = () => drinkPotionNow();
+    $('#stunPotion').onclick = () => drinkPotionNow();
+    updateClickerHp();
+    updateWarriorHp();
+  }
+
+  function updateClickerHp() {
+    const c = state.clicker;
+    if (!c) return;
+    const hp = Math.max(0, Math.round(c.hp));
+    const fill = $('#hpFill'); const text = $('#hpText');
+    if (fill) fill.style.width = Math.max(0, (hp / c.maxHp) * 100) + '%';
+    if (text) text.textContent = `${hp} / ${c.maxHp}`;
+  }
+
+  function updateWarriorHp() {
+    const c = state.clicker;
+    if (!c) return;
+    const fill = $('#whpFill'); const text = $('#whpText');
+    if (fill) fill.style.width = Math.max(0, (c.whp / c.wmax) * 100) + '%';
+    if (text) text.textContent = `${Math.max(0, Math.round(c.whp))} / ${c.wmax}`;
+    const heal = $('#healBtn');
+    if (heal) heal.disabled = c.stunned || c.whp >= c.wmax || invQty('potion') < 1;
+    const stunPotion = $('#stunPotion');
+    if (stunPotion) stunPotion.disabled = invQty('potion') < 1;
+  }
+
+  function attackMonster(ev, dmg) {
+    const c = state.clicker;
+    const host = $('#monsterHit');
+    if (!c || !c.monster || !host || host.disabled || c.stunned) return;
+    if (state.busy) return;
+    const s = state.user.supply;
+    if (s && s.qty < 1) { toast(esc(s.hint), 'bad'); return; }
+    c.hp = Math.max(0, c.hp - dmg);
+    updateClickerHp();
+    host.classList.remove('hit');
+    void host.offsetWidth;
+    host.classList.add('hit');
+    const float = document.createElement('span');
+    float.className = 'dmg-float';
+    float.textContent = `-${dmg}`;
+    host.appendChild(float);
+    setTimeout(() => float.remove(), 700);
+    if (c.hp <= 0) {
+      host.disabled = true;
+      c.kills += 1;
+      runAction({});
+      return;
+    }
+    // 3~4타렸다 몬스터가 반격한다.
+    c.hits += 1;
+    const every = (state.config.warrior || {}).counter_every || 3;
+    if (c.hits % every === 0) counterAttack();
+  }
+
+  function counterAttack() {
+    const c = state.clicker;
+    if (!c || !c.monster) return;
+    const dmg = c.monster.counter || 15;
+    c.whp = Math.max(0, c.whp - dmg);
+    updateWarriorHp();
+    const wrap = $('.w-hp');
+    if (wrap) {
+      wrap.classList.remove('hurt');
+      void wrap.offsetWidth;
+      wrap.classList.add('hurt');
+    }
+    const bar = $('#whpFill');
+    if (bar && bar.parentElement) {
+      const float = document.createElement('span');
+      float.className = 'dmg-float warrior';
+      float.textContent = `-${dmg}`;
+      bar.parentElement.appendChild(float);
+      setTimeout(() => float.remove(), 700);
+    }
+    if (c.whp <= 0) startStun();
+  }
+
+  function startStun() {
+    const c = state.clicker;
+    if (!c) return;
+    c.stunned = true;
+    const overlay = $('#stunOverlay');
+    if (overlay) overlay.classList.remove('hidden');
+    const host = $('#monsterHit');
+    if (host) host.disabled = true;
+    const stunMs = (state.config.warrior || {}).stun_ms || 5000;
+    const until = Date.now() + stunMs;
+    const tick = () => {
+      const left = Math.max(0, until - Date.now());
+      const el = $('#stunTimer');
+      if (el) el.textContent = left > 0 ? `${Math.ceil(left / 1000)}초 후 회복…` : '회복 중…';
+      // 기절한 동안 몬스터도 천천히 피를 채운다(초당 8%).
+      if (c.hp < c.maxHp) {
+        c.hp = Math.min(c.maxHp, c.hp + c.maxHp * 0.08 * (TICK_MS / 1000));
+        updateClickerHp();
+      }
+      if (left <= 0) {
+        if (c.stunTimer) clearInterval(c.stunTimer);
+        c.stunTimer = null;
+        reviveWarrior(false);
+      }
+    };
+    if (c.stunTimer) clearInterval(c.stunTimer);
+    c.stunTimer = setInterval(tick, TICK_MS);
+    tick();
+    // 기절 중에는 포션으로만 즉시 회복할 수 있다.
+    updateWarriorHp();
+  }
+
+  function reviveWarrior(viaPotion) {
+    const c = state.clicker;
+    if (!c) return;
+    c.stunned = false;
+    c.whp = c.wmax;
+    if (c.stunTimer) { clearInterval(c.stunTimer); c.stunTimer = null; }
+    const overlay = $('#stunOverlay');
+    if (overlay) overlay.classList.add('hidden');
+    const host = $('#monsterHit');
+    if (host) host.disabled = false;
+    updateWarriorHp();
+    updateClickerHp();
+    if (viaPotion) toast('🧪 포션을 마시고 벌떡 일어났습니다', 'gold');
+  }
+
+  async function drinkPotionNow() {
+    if (state.busy || !state.user) return;
+    if (state.user.job !== 'warrior') return;
+    state.busy = true;
+    try {
+      const data = await api('/warrior/potion', { method: 'POST', body: {} });
+      applyUser(data.user);
+      reviveWarrior(true);
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  /* ────────────── 직업별 보조 패널 ────────────── */
+  function renderJobPanel(u) {
+    const el = $('#jobPanel');
+    if (!el) return;
+    if (u.job === 'blacksmith') renderSmithCraft(el);
+    else if (u.job === 'farmer') renderBrew(el);
+    else if (u.job === 'fisher') renderRareNet(el);
+    else el.innerHTML = '';
+  }
+
+  function renderSmithCraft(el) {
+    const craft = state.config.craft;
+    const rows = Object.entries(craft.recipes).map(([tool, recipe]) => {
+      const parts = Object.entries(recipe).map(([key, qty]) => {
+        const have = invQty(key);
+        const meta = state.config.items[key] || {};
+        return `<span class="${have >= qty ? '' : 'short'}">${meta.icon || ''}${esc(meta.name || key)} ${have}/${qty}</span>`;
+      }).join('');
+      const can = Object.entries(recipe).every(([k, q]) => invQty(k) >= q) && state.user.coins >= craft.coins;
+      return `<div class="craft-row">
+        ${pixelSvg(TOOL_ICON[tool], 22)}
+        <b>${esc(state.config.tools[tool].name)}</b>
+        <span class="recipe">${parts}</span>
+        <button class="mini-btn" type="button" data-craftbtn="${tool}" ${can ? '' : 'disabled'}>제작</button>
+      </div>`;
+    }).join('');
+    el.innerHTML = `<div class="panel">
+      <div class="panel-head"><h3>🔨 도구 제작소</h3><span class="muted small">${fmt(craft.coins)}🪙 + 세 직업 재료</span></div>
+      ${rows}
+      <p class="muted small">도구는 대장장이만 만들고 강화합니다. 재료는 의뢰·장터로 모으세요.</p>
+      <button class="btn wide" type="button" id="gotoForge">강화 · 제작 화면으로</button>
+    </div>`;
+    $$('[data-craftbtn]', el).forEach((b) => { b.onclick = () => craftTool(b.dataset.craftbtn); });
+    $('#gotoForge').onclick = () => switchTab('forge');
+  }
+
+  function renderBrew(el) {
+    const r = state.config.potion;
+    const parts = Object.entries(r.recipe).map(([k, q]) => {
+      const have = invQty(k);
+      const meta = state.config.items[k] || {};
+      return `<span class="${have >= q ? '' : 'short'}">${meta.icon} ${esc(meta.name)} <b class="have">${have}</b>/${q}</span>`;
+    }).join(' · ');
+    const can = Object.entries(r.recipe).every(([k, q]) => invQty(k) >= q);
+    el.innerHTML = `<div class="panel">
+      <div class="panel-head"><h3>🧪 포션 양조대</h3><span class="muted small">농부 전용</span></div>
+      <div class="brew-row">${parts}</div>
+      <button class="btn gold wide" type="button" id="brewBtn" ${can ? '' : 'disabled'}>포션 ${r.yield}개 양조</button>
+      <p class="muted small">포션은 용사의 사냥 1회에 1개 쓰입니다. 양조한 포션은 의뢰·장터로 팔 수 있습니다.</p>
+    </div>`;
+    $('#brewBtn').onclick = brewPotion;
+  }
+
+  function renderRareNet(el) {
+    const rare = ['golden_carp', 'deep_tuna', 'treasure_box'];
+    const odds = state.user.odds || [];
+    const rows = rare.map((key) => {
+      const o = odds.find((x) => x.key === key);
+      const meta = state.config.items[key] || {};
+      const pct = o ? o.chance : 0;
+      return `<div class="rn-row"><span>${meta.icon}</span><span>${esc(meta.name)}</span>
+        <span class="bar"><i style="width:${Math.min(100, pct)}%"></i></span><span class="muted small">${pct}%</span></div>`;
+    }).join('');
+    el.innerHTML = `<div class="panel">
+      <div class="panel-head"><h3>🎣 어획 어망</h3><span class="muted small">희귀 어종</span></div>
+      <div class="rare-net">${rows}</div>
+      <p class="muted small">줄다리기 3/3 성공이면 더 깊은 바다를 친 것으로 쳐서 희귀 확률이 크게 오릅니다.</p>
+    </div>`;
   }
 
   function renderOdds() {
@@ -461,7 +1212,7 @@
   function renderFeed() {
     const wrap = $('#dropFeed');
     if (!state.feed.length) {
-      wrap.innerHTML = '<p class="empty">광맥 앞에 서 있습니다. 한 번 돌려 보세요!</p>';
+      wrap.innerHTML = '<p class="empty">아직 아무것도 없습니다. 한 번 돌려 보세요!</p>';
       return;
     }
     wrap.innerHTML = state.feed.slice(0, 8).map((f) => `
@@ -499,36 +1250,68 @@
     } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
   }
 
-  async function doAction() {
-    if (state.busy || Date.now() < state.cooldownUntil) return;
+  function doAction() {
+    if (!state.user || state.busy || state.fishing || Date.now() < state.cooldownUntil) return;
+    if (state.user.job === 'fisher') { startFishing(); return; }
+    if (state.user.job === 'farmer' || state.user.job === 'warrior') return;
+    const payload = {};
+    if (state.user.job === 'blacksmith') payload.grade = gaugeGrade();
+    runAction(payload);
+  }
+
+  async function runAction(payload = {}) {
+    if (state.busy || !state.user) return;
     state.busy = true;
     const btn = $('#actionBtn');
-    btn.classList.add('busy');
+    if (btn) btn.classList.add('busy');
     try {
-      const data = await api('/action', { method: 'POST', body: {} });
+      const data = await api('/action', { method: 'POST', body: payload });
       applyUser(data.user);
-      const entries = data.returns
-        .slice()
-        .sort((a, b) => b.sell - a.sell)
-        .map((r) => ({
-          ico: iconFor(r.key),
-          name: r.name,
-          qty: r.qty,
-          rare: ['golden_carp', 'deep_tuna', 'treasure_box', 'golden_apple', 'mandrake', 'mithril'].includes(r.key),
-          value: r.sell ? `${fmt(r.sell * r.qty)}🪙` : '',
-        }));
-      if (data.coins) entries.push({ name: data.monster ? `${data.monster} 처치!` : '코인', value: `+${fmt(data.coins)}`, coins: true });
-      if (!entries.length) entries.push({ name: '빈손… 광맥이 메말랐다', value: '' });
-      state.feed = entries.concat(state.feed).slice(0, 12);
-      renderFeed();
+      presentAction(data);
       startCooldown(data.cooldown);
+      if (data.job === 'warrior') spawnMonster();
     } catch (e) {
       if (e.payload && e.payload.code === 'cooldown') startCooldown(e.payload.remaining || 1);
       else toast(esc(e.message), 'bad');
+      if (state.user && state.user.job === 'warrior') spawnMonster();
     } finally {
       state.busy = false;
-      btn.classList.remove('busy');
+      if (btn) btn.classList.remove('busy');
+      updateCooldownUI();
     }
+  }
+
+  function presentAction(data) {
+    const entries = data.returns
+      .slice()
+      .sort((a, b) => b.sell - a.sell)
+      .map((r) => ({
+        ico: iconFor(r.key),
+        name: r.name,
+        qty: r.qty,
+        rare: ['golden_carp', 'deep_tuna', 'treasure_box', 'golden_apple', 'mandrake', 'mithril', 'dragon_scale'].includes(r.key),
+        value: r.sell ? `${fmt(r.sell * r.qty)}🪙` : '',
+      }));
+    if (data.coins) entries.push({ name: data.monster ? `${data.monster} 처치!` : '코인', value: `+${fmt(data.coins)}`, coins: true });
+    if (data.grade) {
+      entries.unshift({
+        name: data.grade === 'perfect' ? 'PERFECT! 광맥 대박' : data.grade === 'miss' ? 'MISS… 빗나갔다' : 'GOOD! 채굴 성공',
+        value: '',
+      });
+    }
+    if (data.hits != null && data.job === 'fisher') {
+      entries.unshift({ name: `줄다리기 ${data.hits}/3`, value: data.missed ? '놓침' : '' });
+    }
+    if (!entries.length) entries.push({ name: '빈손…', value: '' });
+    state.feed = entries.concat(state.feed).slice(0, 12);
+    renderFeed();
+    const flash = $('#gradeFlash');
+    if (flash && data.grade) {
+      flash.className = `grade-flash ${data.grade}`;
+      flash.textContent = data.grade.toUpperCase();
+    }
+    if (data.grade === 'perfect') toast('PERFECT! 미스릴까지 캤습니다', 'gold');
+    if (data.grade === 'miss') toast('MISS… 철 1개만 건졌습니다', 'bad');
   }
 
   /* ══════════════════════════════════════════════ 쿨다운 */
@@ -540,20 +1323,32 @@
 
   function updateCooldownUI() {
     const btn = $('#actionBtn');
-    if (!btn) return;
+    if (!btn || !state.user) return;
+    if (state.user.job === 'farmer' || state.user.job === 'warrior') return;
+    const fill = $('#cdFill');
+    if (state.fishing) {
+      btn.disabled = true;
+      $('#actionCd').textContent = '줄다리기 중…';
+      if (fill) { fill.classList.remove('ready'); fill.style.width = '0%'; }
+      return;
+    }
+    const supply = state.user.supply;
+    if (supply && supply.qty < 1) {
+      btn.disabled = true;
+      $('#actionCd').textContent = `${supply.name} 부족`;
+      if (fill) { fill.classList.remove('ready'); fill.style.width = '0%'; }
+      return;
+    }
     const total = (state.user && state.user.cooldown) || 2;
     const left = Math.max(0, state.cooldownUntil - Date.now()) / 1000;
-    const fill = $('#cdFill');
     if (left <= 0.02) {
       btn.disabled = false;
       $('#actionCd').textContent = '';
-      fill.classList.add('ready');
-      fill.style.width = '100%';
+      if (fill) { fill.classList.add('ready'); fill.style.width = '100%'; }
     } else {
       btn.disabled = true;
       $('#actionCd').textContent = left.toFixed(1) + 's';
-      fill.classList.remove('ready');
-      fill.style.width = Math.min(100, (1 - left / total) * 100) + '%';
+      if (fill) { fill.classList.remove('ready'); fill.style.width = Math.min(100, (1 - left / total) * 100) + '%'; }
     }
   }
 
@@ -563,44 +1358,115 @@
   }
 
   /* ══════════════════════════════════════════════ 강화 */
+  const isSmith = (u) => !!u && u.job === 'blacksmith';
+
   function renderForge() {
     const u = state.user;
     if (!u) return;
-    $('#bonusNote').textContent = u.bonus ? `성공률 +${u.bonus}%p 적용 중` : '대장장이는 +10%p';
+    const smith = isSmith(u);
+    $('#bonusNote').textContent = smith ? `성공률 +${u.bonus}%p 적용 중` : '대장장이 전용';
+    renderForgeGate(u);
     const wrap = $('#toolList');
     if (!u.tools.length) {
       wrap.innerHTML = '<p class="empty">도구가 없습니다. 상점이나 장터에서 구해 보세요.</p>';
     } else {
       wrap.innerHTML = u.tools.map((t) => toolCard(t, u)).join('');
-      $$('[data-enhance]', wrap).forEach((btn) => {
-        btn.onclick = () => {
-          const charmEl = wrap.querySelector(`input[data-charm="${btn.dataset.enhance}"]`);
-          enhance(Number(btn.dataset.enhance), !!(charmEl && charmEl.checked));
-        };
-      });
-      $$('.charm-toggle input', wrap).forEach((input) => {
-        input.onchange = () => input.closest('.charm-toggle').classList.toggle('on', input.checked);
-      });
-      $$('[data-ask]', wrap).forEach((btn) => {
-        btn.onclick = () => openQuestForm({ item_key: btn.dataset.ask, qty: Number(btn.dataset.askQty) || 1 });
-      });
-      $$('[data-gomarket]', wrap).forEach((btn) => {
-        btn.onclick = () => jumpToMarket(btn.dataset.gomarket);
+      if (smith) {
+        $$('[data-enhance]', wrap).forEach((btn) => {
+          btn.onclick = () => {
+            const charmEl = wrap.querySelector(`input[data-charm="${btn.dataset.enhance}"]`);
+            enhance(Number(btn.dataset.enhance), !!(charmEl && charmEl.checked));
+          };
+        });
+        $$('.charm-toggle input', wrap).forEach((input) => {
+          input.onchange = () => input.closest('.charm-toggle').classList.toggle('on', input.checked);
+        });
+        $$('[data-ask]', wrap).forEach((btn) => {
+          btn.onclick = () => openQuestForm({ item_key: btn.dataset.ask, qty: Number(btn.dataset.askQty) || 1 });
+        });
+        $$('[data-gomarket]', wrap).forEach((btn) => {
+          btn.onclick = () => jumpToMarket(btn.dataset.gomarket);
+        });
+      }
+      $$('[data-asktool]', wrap).forEach((btn) => {
+        btn.onclick = () => openQuestForm({
+          kind: 'tool',
+          tool_type: btn.dataset.asktool,
+          min_level: Number(btn.dataset.asklevel) || 0,
+        });
       });
     }
 
     const craftCard = $('#craftCard');
-    if (u.job === 'blacksmith') {
+    if (smith) {
       craftCard.classList.remove('hidden');
       const craft = state.config.craft;
-      $('#craftCost').textContent = `철 ${craft.materials.iron} · 강화석 ${craft.materials.stone} · ${craft.coins} 코인`;
-      $('#craftGrid').innerHTML = Object.entries(state.config.tools).map(([key, t]) => `
-        <button class="craft-btn" data-craft="${key}" type="button">${pixelSvg(TOOL_ICON[key], 26)}${esc(t.name)}</button>`).join('');
+      $('#craftCost').textContent = `${fmt(craft.coins)} 코인 + 철·강화석 + 다른 세 직업의 재료`;
+      $('#craftGrid').innerHTML = Object.entries(state.config.tools).map(([key, t]) => {
+        const recipe = craft.recipes[key] || {};
+        const ok = Object.entries(recipe).every(([k, qty]) => invQty(k) >= qty) && state.user.coins >= craft.coins;
+        const missing = Object.entries(recipe).filter(([k, qty]) => invQty(k) < qty).length;
+        return `<button class="craft-btn ${ok ? '' : 'short'}" data-craft="${key}" type="button">${pixelSvg(TOOL_ICON[key], 26)}${esc(t.name)}<small>${ok ? '제작 가능' : `재료 ${missing}종 부족`}</small></button>`;
+      }).join('');
       $$('[data-craft]').forEach((btn) => { btn.onclick = () => craftTool(btn.dataset.craft); });
     } else {
       craftCard.classList.add('hidden');
     }
+    renderCycle();
     renderOddsTable();
+  }
+
+  /** 비대장장이 — 강화 실행 대신 의뢰·장터로 안내한다. */
+  function renderForgeGate(u) {
+    const gate = $('#forgeGate');
+    if (!gate) return;
+    if (isSmith(u)) { gate.classList.add('hidden'); gate.innerHTML = ''; return; }
+    const job = state.config.jobs[u.job];
+    const tool = myTool();
+    const nextLevel = Math.min(10, (tool ? tool.level : 0) + 1);
+    gate.classList.remove('hidden');
+    gate.innerHTML = `
+      <b class="gate-title">🔨 강화는 대장장이 전용입니다</b>
+      <p class="muted small">모루를 다룰 수 있는 건 대장장이뿐입니다. ${esc(job.icon)} ${esc(job.name)}의 ${esc(job.tool_name)} +${nextLevel} 강화를 의뢰로 맡기거나, 장터에서 강화된 도구를 사세요.</p>
+      <div class="gate-actions">
+        <button class="btn gold small" id="gateQuestBtn" type="button">도구 강화 의뢰 올리기</button>
+        <button class="btn small" id="gateMarketBtn" type="button">장터에서 강화 도구 사기</button>
+      </div>`;
+    $('#gateQuestBtn').onclick = () => openQuestForm({ kind: 'tool', tool_type: job.tool, min_level: nextLevel });
+    $('#gateMarketBtn').onclick = () => jumpToMarket('tool');
+  }
+
+  /** 4직업 순환 관계 — 실제 규칙을 설정값에서 뽑아 만든다. */
+  function renderCycle() {
+    const box = $('#cycleBody');
+    if (!box) return;
+    const cfg = state.config;
+    const jobs = cfg.jobs;
+    const items = cfg.items;
+    const supply = cfg.activity_supply || {};
+    const how = { fisher: '낚시 1회에 1개', farmer: '밭 1칸에 1개(비료)', warrior: '사냥 1회에 1개' };
+    const lines = Object.entries(supply).map(([consumer, key]) => {
+      const item = items[key] || {};
+      const producer = cfg.group_job[item.group];
+      const p = jobs[producer] || {};
+      const c = jobs[consumer] || {};
+      return `<div class="cycle-line"><b>${p.icon || ''} ${esc(p.name || '')} → ${item.icon || ''} ${esc(item.name || '')} → ${c.icon || ''} ${esc(c.name || '')}</b><span>${how[consumer] || ''}</span></div>`;
+    }).join('');
+    box.innerHTML = `${lines}
+      <div class="cycle-line"><b>🎣🌾⚔️ 재료 → 🔨 대장장이</b><span>도구 제작·강화는 대장장이 전용. 물고기·작물·전리품을 모아 네 가지 도구를 만듭니다.</span></div>
+      <p class="muted small cycle-foot">미끼·배설물·포션은 세 직업 사이를 돌고, 그 재료가 대장장이의 도구로 모입니다. 강화는 모든 도구 +4강부터 다른 직업 재료가 듭니다.</p>`;
+  }
+
+  function ownedToolTypes() {
+    const set = new Set(state.user.tools.filter((t) => !t.listed).map((t) => t.tool_type));
+    set.add(state.config.jobs[state.user.job].tool);
+    return [...set];
+  }
+
+  function oddsToolType() {
+    const owned = ownedToolTypes();
+    if (state.oddsTool && owned.includes(state.oddsTool)) return state.oddsTool;
+    return state.config.jobs[state.user.job].tool;
   }
 
   /** 강화 1회에 필요한 재료 — 강화석 + (망치면) 다른 직업의 자원 */
@@ -615,7 +1481,7 @@
     ];
   }
 
-  function matList(reqs) {
+  function matList(reqs, smith = true) {
     const rows = reqs.map((m) => {
       const short = m.have < m.need;
       const ico = m.key === 'stone' ? pixelSvg('gem', 16) : itemIcon({ key: m.key, icon: m.icon });
@@ -625,10 +1491,11 @@
         <span class="m-qty"><b>${fmt(m.have)}</b> / ${m.need}</span>
       </div>`;
     }).join('');
-    return `<div class="enh-mats"><div class="m-cap">보유 / 필요</div>${rows}</div>`;
+    return `<div class="enh-mats"><div class="m-cap">${smith ? '보유 / 필요' : '필요 (대장장이가 청구)'}</div>${rows}</div>`;
   }
 
   function toolCard(t, u) {
+    const smith = isSmith(u);
     let enh = '';
     if (t.next) {
       const d = t.next.dist;
@@ -637,7 +1504,7 @@
       const missing = reqs.filter((m) => m.have < m.need);
       const short = u.coins < t.next.coins ? '코인 부족' : missing.length ? `${missing[0].name} 부족` : '';
       const jobs = [...new Set(missing.map((m) => m.job_name).filter(Boolean))];
-      const need = missing.length
+      const need = smith && missing.length
         ? `<div class="enh-short">
              <span>${missing.map((m) => `${esc(m.name)} ${m.need - m.have}개`).join(' · ')} 더 필요${jobs.length ? ` · ${jobs.map(esc).join('·')}에게` : ''}</span>
              <div class="short-actions">
@@ -646,13 +1513,26 @@
              </div>
            </div>`
         : '';
+      const actions = smith
+        ? `<div class="enh-actions">
+            <label class="charm-toggle ${charms ? '' : 'off'}">
+              <input type="checkbox" data-charm="${t.id}" ${charms ? '' : 'disabled'} />부적 ${charms}
+            </label>
+            <button class="forge-btn" data-enhance="${t.id}" type="button" ${short ? 'disabled' : ''}>
+              ${short || '강화하기'}
+            </button>
+          </div>`
+        : `<div class="enh-actions">
+            <button class="mini-btn" type="button" data-asktool="${t.tool_type}" data-asklevel="${t.next.target}">강화 의뢰</button>
+            <button class="forge-btn" type="button" disabled>대장장이 전용</button>
+          </div>`;
       enh = `
         <div class="enh">
           <div class="enh-top">
             <span>다음 <b style="color:var(--gold)">+${t.next.target}</b></span>
             <span class="enh-cost${u.coins < t.next.coins ? ' short' : ''}"><span>${fmt(t.next.coins)}🪙</span></span>
           </div>
-          ${matList(reqs)}
+          ${matList(reqs, smith)}
           <div class="probs">
             ${probRow('success', '성공', d.success)}
             ${probRow('maintain', '유지', d.maintain)}
@@ -660,14 +1540,7 @@
             ${probRow('destroy', '파괴', d.destroy)}
           </div>
           ${need}
-          <div class="enh-actions">
-            <label class="charm-toggle ${charms ? '' : 'off'}">
-              <input type="checkbox" data-charm="${t.id}" ${charms ? '' : 'disabled'} />부적 ${charms}
-            </label>
-            <button class="forge-btn" data-enhance="${t.id}" type="button" ${short ? 'disabled' : ''}>
-              ${short || '강화하기'}
-            </button>
-          </div>
+          ${actions}
         </div>`;
     } else {
       enh = '<div class="enh"><button class="forge-btn max" type="button" disabled>+10 · 최대 강화</button></div>';
@@ -694,11 +1567,23 @@
 
   function renderOddsTable() {
     const steps = state.config.enhance_steps;
+    const toolType = oddsToolType();
+    const sel = $('#oddsTool');
+    const owned = ownedToolTypes();
+    sel.innerHTML = owned.map((key) => {
+      const t = state.config.tools[key];
+      return `<option value="${key}">${t.icon} ${esc(t.name)}</option>`;
+    }).join('');
+    sel.value = toolType;
+    sel.onchange = () => { state.oddsTool = sel.value; renderOddsTable(); };
+
     const rows = Object.keys(steps).map((lvl) => {
       const s = steps[lvl];
-      const d = state.user.bonus ? s.blacksmith : s.base;
-      const extra = (s.extra || []).length
-        ? s.extra.map((m) => `<span title="${esc(m.name)}">${m.icon}${m.qty}</span>`).join(' ')
+      // 강화는 대장장이만 하므로 실제 확률은 항상 대장장이 보너스(+10%p) 기준.
+      const d = s.blacksmith;
+      const mats = (s.extras && s.extras[toolType]) || (toolType === 'hammer' ? s.extra : null) || [];
+      const extra = mats.length
+        ? mats.map((m) => `<span title="${esc(m.name)}${m.job_name ? ' · ' + esc(m.job_name) : ''}">${m.icon}${m.qty}</span>`).join(' ')
         : '<span class="muted">—</span>';
       return `<tr>
         <td>+${lvl}</td><td>${fmt(s.coins)}</td><td>${s.stones}</td>
@@ -707,19 +1592,33 @@
         <td class="c-x">${extra}</td>
       </tr>`;
     }).join('');
-    $('#oddsTable').innerHTML = `<thead><tr><th>단계</th><th>코인</th><th>돌</th><th>성공</th><th>유지</th><th>하락</th><th>파괴</th><th>망치 재료</th></tr></thead><tbody>${rows}</tbody>`;
+    const toolName = state.config.tools[toolType].name;
+    $('#oddsTable').innerHTML = `<thead><tr><th>단계</th><th>코인</th><th>돌</th><th>성공</th><th>유지</th><th>하락</th><th>파괴</th><th>${esc(toolName)} 재료</th></tr></thead><tbody>${rows}</tbody>`;
   }
 
   async function craftTool(toolType) {
     if (state.busy) return;
     const c = state.config.craft;
     const name = state.config.tools[toolType].name;
-    if (!confirm(`${name}을(를) 제작할까요?\n철 ${c.materials.iron} · 강화석 ${c.materials.stone} · ${c.coins} 코인`)) return;
+    const recipe = Object.entries(c.recipes[toolType] || {})
+      .map(([k, qty]) => `${(state.config.items[k] || {}).name || k} ${qty}`)
+      .join(' · ');
+    if (!confirm(`${name}을(를) 제작할까요?\n${recipe} · ${c.coins} 코인`)) return;
     state.busy = true;
     try {
       const data = await api('/craft', { method: 'POST', body: { tool_type: toolType } });
       applyUser(data.user);
       toast(`${esc(name)} 제작 완료! <b>+0</b>`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function brewPotion() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/craft/potion', { method: 'POST', body: {} });
+      applyUser(data.user);
+      toast(`🧪 포션 ${data.brewed.made}개 양조 완료`, 'gold');
     } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
   }
 
@@ -972,6 +1871,7 @@
   function openQuestForm(preset) {
     const u = state.user;
     const opt = preset && preset.item_key ? preset : null;
+    const toolOpt = preset && preset.kind === 'tool' && preset.tool_type ? preset : null;
     const owned = u.inventory.filter((i) => i.qty > 0 && i.key !== 'charm');
     const ownedKeys = new Set(owned.map((i) => i.key));
     const rest = Object.entries(state.config.items)
@@ -1040,7 +1940,7 @@
       $('#qItemBox').classList.toggle('hidden', kind !== 'item');
       $('#qToolBox').classList.toggle('hidden', kind !== 'tool');
     };
-    state.questKind = 'item';
+    state.questKind = toolOpt ? 'tool' : 'item';
     kindButtons.forEach((b) => {
       b.onclick = () => { state.questKind = b.dataset.qkind; syncKind(); suggestQuestJob(); };
     });
@@ -1055,7 +1955,7 @@
       } else {
         const key = $('#qItem').value;
         const group = (state.config.items[key] || {}).group;
-        job = { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior' }[group] || '';
+        job = (state.config.group_job || { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior' })[group] || '';
       }
       $('#qJob').value = job;
       const meta = state.config.items[kind === 'item' ? $('#qItem').value : ''];
@@ -1071,6 +1971,10 @@
       const sel = $('#qItem');
       if (sel) sel.value = opt.item_key;
       if (opt.qty) $('#qQty').value = Math.min(99, Math.max(1, Number(opt.qty) || 1));
+    }
+    if (toolOpt) {
+      $('#qTool').value = toolOpt.tool_type;
+      $('#qLevel').value = String(Math.min(10, Math.max(0, Number(toolOpt.min_level) || 0)));
     }
     suggestQuestJob();
 
@@ -1501,6 +2405,13 @@
       if (!document.hidden && state.user) {
         api('/me').then((d) => { state.user = d.user; renderHeader(); }).catch(() => {});
       }
+    });
+
+    // 낚시 줄다리기 — 키보드 좌우키도 받는다.
+    document.addEventListener('keydown', (e) => {
+      if (!state.fishing) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); answerTug('left'); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); answerTug('right'); }
     });
   }
 

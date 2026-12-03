@@ -20,9 +20,9 @@ export const JOBS = {
     icon: '🔨',
     tool: 'hammer',
     action: '광석 채굴',
-    tagline: '강화 성공률 +10%p · 상점 전용',
-    desc: '광맥을 캐 강화석과 미스릴을 얻는다. 대장간 상점은 대장장이만 이용할 수 있고, 다른 직업의 도구를 제작하며, 어떤 도구든 강화할 때 성공률 +10%p를 받는다.',
-    buff: 'enhance +10%p',
+    tagline: '강화 전용 · 상점 전용',
+    desc: '광맥을 캐 강화석·철·미스릴을 얻는다. 모든 직업의 도구를 제작하고, 모든 도구를 강화할 수 있는 유일한 직업이다(성공률 +10%p). 대장간 상점도 대장장이만 이용한다.',
+    buff: 'enhance only',
   },
   fisher: {
     name: '낚시꾼',
@@ -30,7 +30,7 @@ export const JOBS = {
     tool: 'rod',
     action: '낚시하기',
     tagline: '희귀 어종 · 보물상자',
-    desc: '낚싯대 등급이 높을수록 황금 잉어, 심해 참치, 보물상자가 걸린다. 잡은 물고기는 상점에 바로 팔거나 장터에 올린다.',
+    desc: '낚싯대 등급이 높을수록 황금 잉어, 심해 참치, 보물상자가 걸린다. 잡은 물고기는 상점에 팔거나 장터에 올린다. 낚싯대 강화는 대장장이에게 의뢰한다.',
     buff: 'rare catch',
   },
   farmer: {
@@ -39,7 +39,7 @@ export const JOBS = {
     tool: 'hoe',
     action: '수확하기',
     tagline: '황금 사과 · 만드라고라',
-    desc: '호미 등급이 높을수록 황금 사과와 만드라고라가 열린다. 수확물은 상점에 바로 팔거나 장터에 올린다.',
+    desc: '호미 등급이 높을수록 황금 사과와 만드라고라가 열린다. 수확물은 상점에 팔거나 장터에 올린다. 호미 강화는 대장장이에게 의뢰한다.',
     buff: 'rare crop',
   },
   warrior: {
@@ -47,8 +47,8 @@ export const JOBS = {
     icon: '⚔️',
     tool: 'sword',
     action: '사냥하기',
-    tagline: '상위 몬스터 · 광석 드랍',
-    desc: '검 등급이 높을수록 강한 몬스터와 마주친다. 처치하면 코인을 얻고 강화석·미스릴을 드랍하며, 고블린 이상에게서는 용의 비늘도 얻는다.',
+    tagline: '상위 몬스터 · 전리품',
+    desc: '검 등급이 높을수록 강한 몬스터와 마주친다. 처치하면 코인과 강화석·미스릴을 얻고, 슬라임·고블린에게서는 마수 뼈, 고블린 이상에게서는 용의 비늘도 나온다. 검 강화는 대장장이에게 의뢰한다.',
     buff: 'hunt coins + ore',
   },
 };
@@ -67,6 +67,8 @@ export const ITEMS = {
   iron: { name: '철', icon: '⛓️', sell: 18, buy: 55, group: 'material' },
   mithril: { name: '미스릴', icon: '🔮', sell: 140, buy: 320, group: 'material' },
 
+  monster_bone: { name: '마수 뼈', icon: '🦴', sell: 22, group: 'monster' },
+  monster_dung: { name: '몬스터 배설물', icon: '💩', sell: 15, group: 'monster' },
   dragon_scale: { name: '용의 비늘', icon: '🐉', sell: 130, group: 'monster' },
 
   carp: { name: '잉어', icon: '🐟', sell: 6, group: 'fish' },
@@ -79,6 +81,20 @@ export const ITEMS = {
   pumpkin: { name: '호박', icon: '🎃', sell: 16, group: 'crop' },
   golden_apple: { name: '황금 사과', icon: '🍎', sell: 70, group: 'crop' },
   mandrake: { name: '만드라고라', icon: '🌱', sell: 160, group: 'crop' },
+  bait: {
+    name: '미끼',
+    icon: '🪱',
+    sell: 12,
+    group: 'crop',
+    desc: '낚시 1회에 1개. 농부가 수확할 때 얻는다.',
+  },
+  potion: {
+    name: '체력 포션',
+    icon: '🧪',
+    sell: 25,
+    group: 'potion',
+    desc: '사냥 1회에 1개. 농부가 작물로 양조한다.',
+  },
 
   charm: {
     name: '보호 부적',
@@ -90,13 +106,24 @@ export const ITEMS = {
   },
 };
 
-export const GROUPS = { material: '재료', fish: '물고기', crop: '작물', monster: '전리품', consumable: '소모품' };
+export const GROUPS = { material: '재료', fish: '물고기', crop: '작물', monster: '전리품', potion: '포션', consumable: '소모품' };
 
 export const RARE_KEYS = new Set(['golden_carp', 'deep_tuna', 'treasure_box', 'golden_apple', 'mandrake', 'mithril', 'dragon_scale']);
 
 export const TOOL_SHOP_PRICE = 450;
 export const CRAFT_COST_COINS = 80;
-export const CRAFT_MATERIALS = { iron: 4, stone: 3 };
+
+/** 도구 제작 레시피 — 대장장이의 광석 + 다른 세 직업의 물건이 함께 들어간다. */
+export const CRAFT_RECIPES = {
+  hammer: { iron: 3, stone: 2, salmon: 1, wheat: 2, monster_dung: 1 },
+  rod: { iron: 3, stone: 2, carp: 2, wheat: 2, monster_dung: 1 },
+  hoe: { iron: 3, stone: 2, salmon: 1, pumpkin: 1, monster_dung: 1 },
+  sword: { iron: 3, stone: 2, carp: 1, wheat: 2, monster_dung: 1 },
+};
+
+/** 농부의 포션 양조 — 작물로 체력 포션을 만든다. */
+export const POTION_RECIPE = { wheat: 2, pumpkin: 1 };
+export const POTION_YIELD = 2;
 
 /* 의뢰 게시판 */
 export const MAX_OPEN_QUESTS = 6;
@@ -105,7 +132,90 @@ export const QUEST_REWARD_MAX = 100000;
 export const QUEST_NOTE_MAX = 40;
 
 /** 아이템 종류별 추천 직업 */
-export const GROUP_JOB = { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior' };
+export const GROUP_JOB = { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior', potion: 'farmer' };
+
+/**
+ * 대장장이 채굴 판정 보정.
+ *   perfect — 드랍이 1개씩 늘고 미스릴·강화석 보너스
+ *   good    — 기본
+ *   miss    — 철 1개 또는 빈손
+ */
+export function applyMiningGrade(result, grade, rng = defaultRng) {
+  const items = { ...result.items };
+  const total = Object.values(items).reduce((s, v) => s + v, 0);
+  if (grade === 'miss') {
+    return { ...result, items: total > 0 ? { iron: 1 } : {} };
+  }
+  if (grade === 'perfect') {
+    if (total <= 0) return { ...result, items: { stone: 1 } };
+    for (const key of Object.keys(items)) items[key] += 1;
+    if (rng.random() < 0.4) items.mithril = (items.mithril || 0) + 1;
+    return { ...result, items };
+  }
+  return result;
+}
+
+/** 낚시꾼 줄다리기 — 성공 라운드 수만큼 등급이 올라간 것으로 친다. */
+export function fishingLevel(level, hits) {
+  const bonus = Math.max(0, Math.min(FISHING_ROUNDS, Number(hits) || 0));
+  return Math.min(MAX_TOOL_LEVEL, level + bonus);
+}
+
+/**
+ * 직업별 활동 1회에 소모하는 순환 자원.
+ *   낚시꾼 ← 농부의 미끼 · 농부 ← 용사의 배설물(비료) · 용사 ← 농부의 포션
+ * 대장장이는 자기 활동(채굴)에 소모품이 없다.
+ */
+export const ACTIVITY_SUPPLY = { fisher: 'bait', farmer: 'monster_dung', warrior: 'potion' };
+
+/** 가입·전직 때 주는 스타터 키트 수량 — 바로 활동해 볼 수 있게. */
+export const STARTER_SUPPLY_QTY = 5;
+
+/** 소모 자원이 떨어졌을 때 안내 문구. */
+export const ACTIVITY_SUPPLY_HINT = {
+  bait: '미끼가 부족합니다. 농부에게 의뢰하거나 장터에서 구하세요.',
+  monster_dung: '비료(몬스터 배설물)가 부족합니다. 용사에게 의뢰하거나 장터에서 구하세요.',
+  potion: '포션이 부족합니다. 농부에게 의뢰하거나 장터에서 구하세요.',
+};
+
+/** 드랍 확률 — UI 배지에도 그대로 쓴다. */
+export const BAIT_DROP_CHANCE = 0.55;
+export const DUNG_DROP_CHANCE = 0.55;
+export const BONE_DROP_CHANCE = { slime: 0.45, goblin: 0.3 };
+export const SCALE_DROP = { base: 0.04, per_level: 0.015, per_tier: 0.03, max: 0.7 };
+
+/* ------------------------------------------------------- 직업별 미니게임 */
+
+/** 대장장이 채굴 판정 */
+export const MINING_GRADES = ['perfect', 'good', 'miss'];
+
+/** 낚시꾼 줄다리기 — 성공 라운드 수(0~3) */
+export const FISHING_ROUNDS = 3;
+
+/** 농부 방치형 농장 */
+export const FARM_START_PLOTS = 2;
+export const FARM_MAX_PLOTS = 6;
+export const FARM_PLOT_COST = { 3: 300, 4: 600, 5: 1000, 6: 1500 };
+export const FARM_PLANT_DUNG = 1;
+export const FARM_BAIT_CHANCE = 0.55;
+export const FARM_CROPS = {
+  wheat: { name: '밀', icon: '🌾', item: 'wheat', grow_sec: 15, qty: [1, 2], unlock_cost: 0 },
+  pumpkin: { name: '호박', icon: '🎃', item: 'pumpkin', grow_sec: 30, qty: [1, 1], unlock_cost: 200 },
+  golden_apple: { name: '황금 사과', icon: '🍎', item: 'golden_apple', grow_sec: 60, qty: [1, 1], unlock_cost: 500 },
+  mandrake: { name: '만드라고라', icon: '🌱', item: 'mandrake', grow_sec: 120, qty: [1, 1], unlock_cost: 1200 },
+};
+export const FARM_CROP_ORDER = ['wheat', 'pumpkin', 'golden_apple', 'mandrake'];
+
+/** 용사 던전 클리커 — 몬스터별 체력·위험도 */
+export const MONSTER_HP = { slime: 20, goblin: 40, orc: 80, golem: 140, dragon: 220 };
+export const MONSTER_RISK = { slime: '안전', goblin: '보통', orc: '위험', golem: '매우 위험', dragon: '재앙' };
+
+/** 용사 클리커 — 용사 체력·반격·기절 */
+export const WARRIOR_HP_BASE = 100;
+export const WARRIOR_HP_PER_LEVEL = 10;
+export const WARRIOR_COUNTER_EVERY = 3;
+export const COUNTER_DAMAGE = { slime: 15, goblin: 22, orc: 30, golem: 40, dragon: 52 };
+export const STUN_MS = 5000;
 
 
 /* ------------------------------------------------------------------ 강화 */
@@ -136,23 +246,64 @@ export function enhanceCost(level) {
 }
 
 /**
- * 망치를 +4강 이상으로 올릴 때 추가로 필요한 다른 직업의 자원.
- * 대장장이 혼자서는 만들 수 없어 낚시꾼·농부·용사의 손이 필요하다.
+ * +4강부터 추가로 필요한 다른 직업의 자원 — 도구별 순환 재료.
+ * 대장장이가 강화하지만, 재료는 혼자서 만들 수 없어 다른 직업의 손이 필요하다.
+ *   망치 ← 낚시꾼(물고기) · 농부(작물) · 용사(전리품)
+ *   낚싯대 ← 농부(작물) · 대장장이(철·미스릴)
+ *   호미 ← 용사(마수 뼈·용의 비늘) · 대장장이(철·미스릴)
+ *   검 ← 낚시꾼(물고기) · 대장장이(철·미스릴)
  */
-export const HAMMER_EXTRA_MATERIALS = {
-  4: { salmon: 2, pumpkin: 2 },
-  5: { golden_carp: 1, golden_apple: 1 },
-  6: { golden_carp: 2, golden_apple: 2, dragon_scale: 1 },
-  7: { deep_tuna: 1, mandrake: 1, dragon_scale: 2 },
-  8: { deep_tuna: 2, mandrake: 2, dragon_scale: 3 },
-  9: { deep_tuna: 3, mandrake: 3, dragon_scale: 4 },
-  10: { deep_tuna: 4, mandrake: 4, dragon_scale: 5 },
+export const TOOL_EXTRA_MATERIALS = {
+  hammer: {
+    4: { salmon: 2, pumpkin: 2 },
+    5: { golden_carp: 1, golden_apple: 1 },
+    6: { golden_carp: 2, golden_apple: 2, dragon_scale: 1 },
+    7: { deep_tuna: 1, mandrake: 1, dragon_scale: 2 },
+    8: { deep_tuna: 2, mandrake: 2, dragon_scale: 3 },
+    9: { deep_tuna: 3, mandrake: 3, dragon_scale: 4 },
+    10: { deep_tuna: 4, mandrake: 4, dragon_scale: 5 },
+  },
+  rod: {
+    4: { wheat: 3, iron: 2 },
+    5: { pumpkin: 2, iron: 3 },
+    6: { pumpkin: 3, golden_apple: 1, mithril: 1 },
+    7: { golden_apple: 2, mithril: 2 },
+    8: { golden_apple: 3, mandrake: 1, mithril: 2 },
+    9: { mandrake: 2, mithril: 3 },
+    10: { mandrake: 3, mithril: 4 },
+  },
+  hoe: {
+    4: { monster_bone: 2, iron: 2 },
+    5: { monster_bone: 3, iron: 3 },
+    6: { monster_bone: 3, dragon_scale: 1, mithril: 1 },
+    7: { dragon_scale: 2, mithril: 2 },
+    8: { dragon_scale: 3, mithril: 2 },
+    9: { dragon_scale: 4, mithril: 3 },
+    10: { dragon_scale: 5, mithril: 4 },
+  },
+  sword: {
+    4: { carp: 3, iron: 2 },
+    5: { salmon: 2, iron: 3 },
+    6: { salmon: 3, golden_carp: 1, mithril: 1 },
+    7: { golden_carp: 2, mithril: 2 },
+    8: { golden_carp: 3, deep_tuna: 1, mithril: 2 },
+    9: { deep_tuna: 2, mithril: 3 },
+    10: { deep_tuna: 3, mithril: 4 },
+  },
 };
 
-/** 도구 종류·목표 단계에 따른 추가 재료. 망치가 아니면 비어 있다. */
+/** 도구 종류·목표 단계에 따른 추가 재료. */
 export function enhanceExtra(toolType, targetLevel) {
-  if (toolType !== 'hammer') return {};
-  return HAMMER_EXTRA_MATERIALS[targetLevel] || {};
+  const table = TOOL_EXTRA_MATERIALS[toolType];
+  if (!table) return {};
+  return table[targetLevel] || {};
+}
+
+/** 목표 단계 하나에 대한 도구별 추가 재료 — 확률표 UI용. */
+export function enhanceExtraByTool(targetLevel) {
+  return Object.fromEntries(
+    Object.keys(TOOLS).map((toolType) => [toolType, enhanceExtraList(toolType, targetLevel)]),
+  );
 }
 
 /** 추가 재료를 이름·직업까지 붙여 목록으로 만든다. */
@@ -174,7 +325,7 @@ export function enhanceExtraList(toolType, targetLevel) {
   });
 }
 
-/** 강화 1회 비용 묶음 — 코인·강화석·(망치면) 타 직업 재료. */
+/** 강화 1회 비용 묶음 — 코인·강화석·타 직업 재료. */
 export function enhanceStep(toolType, level) {
   const step = ENHANCE_STEPS[level + 1];
   if (!step) throw new Error('max_level');
@@ -323,7 +474,12 @@ export function rollActivity(job, level, rng = defaultRng) {
   if (picked.key === 'stone') qmax = Math.max(qmax, 1 + Math.floor(lv / 4));
   else if (picked.key === 'iron' || picked.key === 'wheat') qmax = Math.max(qmax, 1 + Math.floor(lv / 6));
   const qty = picked.qmin + Math.floor(rng.random() * (qmax - picked.qmin + 1));
-  return { items: { [picked.key]: qty }, coins: 0, monster: null };
+  const items = { [picked.key]: qty };
+  // 농부가 수확하면 미끼도 함께 나온다 — 낚시꾼에게 파는 순환 자원.
+  if (job === 'farmer' && rng.random() < BAIT_DROP_CHANCE) {
+    items.bait = 1 + (rng.random() < 0.35 ? 1 : 0);
+  }
+  return { items, coins: 0, monster: null };
 }
 
 function rollHunt(level, rng = defaultRng) {
@@ -338,8 +494,18 @@ function rollHunt(level, rng = defaultRng) {
   if (rng.random() < 0.03 + 0.012 * level) items.mithril = 1;
   // 용의 비늘은 고블린 이상 몬스터부터, 검 등급이 높을수록 잘 나온다.
   if (picked.index >= 1) {
-    const scaleChance = 0.04 + 0.015 * level + 0.03 * (picked.index - 1);
-    if (rng.random() < Math.min(0.7, scaleChance)) items.dragon_scale = 1;
+    const scaleChance = SCALE_DROP.base + SCALE_DROP.per_level * level + SCALE_DROP.per_tier * (picked.index - 1);
+    if (rng.random() < Math.min(SCALE_DROP.max, scaleChance)) items.dragon_scale = 1;
+  }
+  // 마수 뼈는 슬라임·고블린처럼 약한 상대에게서도 나온다.
+  // 검 +0~+2강 용사도 모아서 농부·대장장이에게 팔 수 있게 하는 초반 전리품.
+  if (picked.index <= 1) {
+    const boneChance = picked.index === 0 ? BONE_DROP_CHANCE.slime : BONE_DROP_CHANCE.goblin;
+    if (rng.random() < boneChance) items.monster_bone = 1;
+  }
+  // 몬스터를 확률적으로 생포해 얻는 배설물 — 농부의 비료.
+  if (rng.random() < DUNG_DROP_CHANCE) {
+    items.monster_dung = 1 + (rng.random() < 0.35 ? 1 : 0);
   }
   return { items, coins, monster: name };
 }

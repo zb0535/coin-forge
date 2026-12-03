@@ -77,6 +77,8 @@
   <main id="main">
     <!-- ───────── 활동 ───────── -->
     <section id="tab-act" class="tabpanel">
+      <div id="stage" class="stage"></div>
+
       <div class="panel hero">
         <div class="hero-icon" id="actToolIcon"></div>
         <div class="hero-text">
@@ -87,16 +89,24 @@
         </div>
       </div>
 
-      <button id="actionBtn" class="action-btn" type="button">
-        <span class="action-px" id="actionIcon"></span>
-        <span id="actionLabel">광석 채굴</span>
-        <span class="action-cd" id="actionCd"></span>
-      </button>
-      <div class="cdbar"><i id="cdFill"></i></div>
+      <div id="supplyBar" class="supply-bar hidden"></div>
+
+      <div id="gamePanel"></div>
+
+      <div id="actControls">
+        <button id="actionBtn" class="action-btn" type="button">
+          <span class="action-px" id="actionIcon"></span>
+          <span id="actionLabel">광석 채굴</span>
+          <span class="action-cd" id="actionCd"></span>
+        </button>
+        <div class="cdbar"><i id="cdFill"></i></div>
+      </div>
+
+      <div id="jobPanel"></div>
 
       <div class="panel">
         <div class="panel-head"><h3>방금 얻은 것</h3><span class="muted small" id="dropsHint">최근 8개</span></div>
-        <div id="dropFeed" class="drop-feed"><p class="empty">광맥 앞에 서 있습니다. 한 번 돌려 보세요!</p></div>
+        <div id="dropFeed" class="drop-feed"><p class="empty">아직 아무것도 없습니다. 한 번 돌려 보세요!</p></div>
       </div>
 
       <div class="panel">
@@ -115,6 +125,8 @@
 
     <!-- ───────── 강화 ───────── -->
     <section id="tab-forge" class="tabpanel hidden">
+      <div id="forgeGate" class="gate hidden"></div>
+
       <div class="panel">
         <div class="panel-head"><h3>내 도구</h3><span class="muted small" id="bonusNote"></span></div>
         <div id="toolList" class="tool-list"></div>
@@ -126,10 +138,18 @@
         <div id="craftGrid" class="craft-grid"></div>
       </div>
 
+      <details class="cycle">
+        <summary>🔄 4직업 순환 관계 <small>서로의 재료가 필요합니다</small></summary>
+        <div class="cycle-body" id="cycleBody"></div>
+      </details>
+
       <div class="panel">
-        <div class="panel-head"><h3>강화 확률표</h3><span class="muted small">+1 → +10</span></div>
+        <div class="panel-head">
+          <h3>강화 확률표</h3>
+          <label class="tool-pick"><span class="muted small">기준 도구</span><select id="oddsTool"></select></label>
+        </div>
         <div class="table-wrap"><table class="odds-table" id="oddsTable"></table></div>
-        <p class="muted small">실패해도 코인·강화석·재료는 사라집니다. 대장장이는 성공률 +10%p.<br/>망치는 +4강부터 다른 직업의 재료가 함께 듭니다.</p>
+        <p class="muted small">실패해도 코인·강화석·재료는 사라집니다. 강화는 대장장이만 할 수 있고, 확률은 대장장이 보너스(+10%p) 기준입니다.<br/>모든 도구는 +4강부터 다른 직업의 재료가 함께 듭니다.</p>
       </div>
     </section>
 
@@ -172,6 +192,7 @@
             <button data-filter="fish" type="button">물고기</button>
             <button data-filter="crop" type="button">작물</button>
             <button data-filter="monster" type="button">전리품</button>
+            <button data-filter="potion" type="button">포션</button>
             <button data-filter="tool" type="button">도구</button>
           </div>
           <div id="listingList" class="listing-list"><p class="empty">불러오는 중…</p></div>
@@ -231,7 +252,7 @@
 
   <nav class="tabbar" id="tabbar">
     <button class="active" data-tab="act" type="button"><span data-px="pickaxe" data-size="22"></span>활동</button>
-    <button data-tab="forge" type="button"><span data-px="hammer" data-size="22"></span>강화</button>
+    <button data-tab="forge" type="button"><span data-px="hammer" data-size="22"></span><span class="tab-label">강화</span></button>
     <button data-tab="market" type="button"><span data-px="scroll" data-size="22"></span>거래소</button>
     <button data-tab="rank" type="button"><span data-px="trophy" data-size="22"></span>랭킹</button>
   </nav>

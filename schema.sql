@@ -126,3 +126,18 @@ CREATE TABLE IF NOT EXISTS quest_deliveries (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_pending
   ON quest_deliveries(quest_id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_delivery_worker ON quest_deliveries(worker_id, status);
+
+-- 농부 방치형 농장 — 운영 D1에도 Worker가 CREATE TABLE IF NOT EXISTS로 자동 생성한다.
+CREATE TABLE IF NOT EXISTS farm_state (
+  user_id INTEGER PRIMARY KEY,
+  plots   INTEGER NOT NULL,
+  crops   TEXT    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS farm_plots (
+  user_id    INTEGER NOT NULL,
+  plot       INTEGER NOT NULL,
+  crop       TEXT    NOT NULL,
+  planted_at INTEGER NOT NULL,
+  ready_at   INTEGER NOT NULL,
+  PRIMARY KEY (user_id, plot)
+);

@@ -14,6 +14,13 @@ import {
   doActivity,
   enhanceTool,
   craft,
+  craftPotion,
+  drinkPotion,
+  farmState,
+  farmPlant,
+  farmHarvest,
+  farmExpand,
+  farmUnlock,
   changeJob,
   shopBuy,
   shopSell,
@@ -149,6 +156,60 @@ route('POST', '/api/craft', async (req, env, now) => {
   const crafted = await craft(env, user, body.tool_type, now);
   const fresh = await userFromToken(env, readToken(req));
   return json({ ok: true, crafted, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/craft/potion', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const brewed = await craftPotion(env, user, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, brewed, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+/* --- 용사 기절 회복 --- */
+
+route('POST', '/api/warrior/potion', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const drank = await drinkPotion(env, user, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, drank, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+/* --- 농부 방치형 농장 --- */
+
+route('GET', '/api/farm', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  return json({ ok: true, farm: await farmState(env, user, now) });
+});
+
+route('POST', '/api/farm/plant', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const planted = await farmPlant(env, user, body, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, planted, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/farm/harvest', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const harvested = await farmHarvest(env, user, body, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, ...harvested, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/farm/expand', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const expanded = await farmExpand(env, user, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, expanded, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/farm/unlock', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const unlocked = await farmUnlock(env, user, body.crop, now);
+  const fresh = await userFromToken(env, readToken(req));
+  return json({ ok: true, unlocked, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
 });
 
 route('POST', '/api/job', async (req, env, now) => {

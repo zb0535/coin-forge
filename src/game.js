@@ -13,10 +13,40 @@ import {
   ITEMS,
   TOOL_SHOP_PRICE,
   CRAFT_COST_COINS,
-  CRAFT_MATERIALS,
+  CRAFT_RECIPES,
+  POTION_RECIPE,
+  POTION_YIELD,
+  ACTIVITY_SUPPLY,
+  ACTIVITY_SUPPLY_HINT,
+  STARTER_SUPPLY_QTY,
+  BAIT_DROP_CHANCE,
+  DUNG_DROP_CHANCE,
+  BONE_DROP_CHANCE,
+  SCALE_DROP,
+  MINING_GRADES,
+  FISHING_ROUNDS,
+  applyMiningGrade,
+  fishingLevel,
+  FARM_START_PLOTS,
+  FARM_MAX_PLOTS,
+  FARM_PLOT_COST,
+  FARM_PLANT_DUNG,
+  FARM_BAIT_CHANCE,
+  FARM_CROPS,
+  FARM_CROP_ORDER,
+  MONSTER_HP,
+  MONSTER_RISK,
+  MONSTERS,
+  WARRIOR_HP_BASE,
+  WARRIOR_HP_PER_LEVEL,
+  WARRIOR_COUNTER_EVERY,
+  COUNTER_DAMAGE,
+  STUN_MS,
+  defaultRng,
   enhanceBonus,
   enhanceStep,
   enhanceExtraList,
+  enhanceExtraByTool,
   enhanceDistribution,
   rollEnhance,
   rollActivity,
@@ -91,6 +121,16 @@ export async function register(env, { nickname, pin, job }, now) {
   if (dup) throw new GameError('nickname_taken', '이미 사용 중인 닉네임입니다.', 409);
 
   const { salt, hash } = await makePinRecord(pin, env.PIN_PEPPER || '');
+  const starterKey = ACTIVITY_SUPPLY[job];
+  const starterStmt = starterKey
+    ? q(
+        env,
+        'INSERT INTO inventory(user_id, item_key, qty) SELECT id, ?, ? FROM users WHERE nick_lower=?',
+        starterKey,
+        STARTER_SUPPLY_QTY,
+        nick.toLowerCase(),
+      )
+    : null;
   const statements = [
     q(
       env,
@@ -114,6 +154,7 @@ export async function register(env, { nickname, pin, job }, now) {
       nick.toLowerCase(),
     ),
   ];
+  if (starterStmt) statements.push(starterStmt);
   try {
     await batch(env, statements);
   } catch (err) {
@@ -205,7 +246,8 @@ function toolPayload(row, job, invMap) {
       coins: cost.coins,
       stones: cost.stones,
       extra: cost.extra.map((m) => ({ ...m, have: (invMap && invMap.get(m.key)) || 0 })),
-      dist: enhanceDistribution(level, enhanceBonus(job)),
+      // 강화는 대장장이만 하므로, 화면에 보이는 확률도 대장장이 기준(+10%p)이다.
+      dist: enhanceDistribution(level, enhanceBonus('blacksmith')),
       base_dist: enhanceDistribution(level, 0),
     };
   }
@@ -220,6 +262,17 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
   ]);
   const job = JOBS[user.job];
   const invMap = new Map(invRows.map((r) => [r.item_key, r.qty]));
+  const supplyKey = ACTIVITY_SUPPLY[user.job] || null;
+  const supply = supplyKey
+    ? {
+        key: supplyKey,
+        name: ITEMS[supplyKey].name,
+        icon: ITEMS[supplyKey].icon,
+        qty: invMap.get(supplyKey) || 0,
+        per_action: 1,
+        hint: ACTIVITY_SUPPLY_HINT[supplyKey],
+      }
+    : null;
   const inventory = invRows
     .filter((r) => ITEMS[r.item_key])
     .map((r) => ({
@@ -243,6 +296,7 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
     tools: toolRows.map((t) => toolPayload(t, user.job, invMap)),
     equipped_level: level,
     inventory,
+    supply,
     odds: activityPreview(user.job, level),
     cooldown: Math.round((cdMs / 1000) * 100) / 100,
     cooldown_remaining: Math.max(0, Math.round((cdMs - (now - (user.last_action || 0))) / 10) / 100),
@@ -254,7 +308,7 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
 
 /* ------------------------------------------------------------------ 활동 */
 
-export async function doActivity(env, user, now, rng) {
+export async function doActivity(env, user, now, rng, input = {}) {
   const cd = cooldownMs(env);
   const remaining = cd - (now - (user.last_action || 0));
   if (remaining > 50) {
@@ -264,12 +318,53 @@ export async function doActivity(env, user, now, rng) {
   }
   const tools = await all(env, 'SELECT * FROM tools WHERE owner_id=? AND listed=0', user.id);
   const level = equippedLevel(tools, user.job);
-  const result = rollActivity(user.job, level, rng);
 
-  const statements = guards(env, [
-    { sql: '(SELECT last_action FROM users WHERE id=?) <= ?', params: [user.id, now - cd] },
-  ]);
+  // 직업별 순환 자원(미끼·비료·포션) 1개를 쓰고 활동한다.
+  const supplyKey = ACTIVITY_SUPPLY[user.job] || null;
+  if (supplyKey) {
+    const have = await itemQty(env, user.id, supplyKey);
+    if (have < 1) {
+      throw new GameError('not_enough_materials', ACTIVITY_SUPPLY_HINT[supplyKey], 400, {
+        item_key: supplyKey,
+        need: 1,
+        have,
+        job: GROUP_JOB[ITEMS[supplyKey].group] || null,
+      });
+    }
+  }
+
+  // 직업별 미니게임 결과를 반영한다.
+  let result;
+  let grade = null;
+  let hits = null;
+  if (user.job === 'blacksmith') {
+    grade = input && MINING_GRADES.includes(input.grade) ? input.grade : 'good';
+    result = applyMiningGrade(rollActivity('blacksmith', level, rng), grade, rng);
+  } else if (user.job === 'fisher') {
+    const rawHits = input && input.hits != null ? Number(input.hits) : NaN;
+    hits = Number.isInteger(rawHits) ? Math.max(0, Math.min(FISHING_ROUNDS, rawHits)) : 1;
+    if (hits === 0) {
+      result = { items: {}, coins: 0, monster: null, missed: true };
+    } else {
+      result = rollActivity('fisher', fishingLevel(level, hits), rng);
+      if (hits >= FISHING_ROUNDS) {
+        for (const key of Object.keys(result.items)) result.items[key] += 1;
+      }
+    }
+  } else {
+    result = rollActivity(user.job, level, rng);
+  }
+
+  const checks = [{ sql: '(SELECT last_action FROM users WHERE id=?) <= ?', params: [user.id, now - cd] }];
+  if (supplyKey) {
+    checks.push({ sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= 1', params: [user.id, supplyKey] });
+  }
+  const statements = guards(env, checks);
   statements.push(q(env, 'UPDATE users SET coins=coins+?, last_action=? WHERE id=?', result.coins, now, user.id));
+  if (supplyKey) {
+    statements.push(addItemStmt(env, user.id, supplyKey, -1));
+    statements.push(guardStmt(env, '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= 0', [user.id, supplyKey]));
+  }
   for (const [key, qty] of Object.entries(result.items)) {
     if (ITEMS[key] && qty > 0) statements.push(addItemStmt(env, user.id, key, qty));
   }
@@ -278,6 +373,14 @@ export async function doActivity(env, user, now, rng) {
   try {
     await batch(env, statements);
   } catch (_err) {
+    if (supplyKey && (await itemQty(env, user.id, supplyKey)) < 1) {
+      throw new GameError('not_enough_materials', ACTIVITY_SUPPLY_HINT[supplyKey], 400, {
+        item_key: supplyKey,
+        need: 1,
+        have: 0,
+        job: GROUP_JOB[ITEMS[supplyKey].group] || null,
+      });
+    }
     throw new GameError('cooldown', '너무 빠릅니다. 잠시 뒤 다시 시도하세요.', 429, { remaining: cd / 1000 });
   }
 
@@ -297,12 +400,31 @@ export async function doActivity(env, user, now, rng) {
     tool_level: level,
     coins_total: fresh.coins,
     cooldown: Math.round((cd / 1000) * 100) / 100,
+    grade,
+    hits,
+    missed: !!result.missed,
+    supply: supplyKey
+      ? {
+          key: supplyKey,
+          name: ITEMS[supplyKey].name,
+          icon: ITEMS[supplyKey].icon,
+          used: 1,
+          left: await itemQty(env, user.id, supplyKey),
+        }
+      : null,
   };
 }
 
 /* ------------------------------------------------------------------ 강화 */
 
 export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
+  if (user.job !== 'blacksmith') {
+    throw new GameError(
+      'forbidden',
+      '강화는 대장장이만 할 수 있습니다. 의뢰 게시판이나 장터를 이용해 주세요.',
+      403,
+    );
+  }
   const tool = await first(env, 'SELECT * FROM tools WHERE id=? AND owner_id=?', toolId, user.id);
   if (!tool || tool.listed) throw new GameError('no_tool', '강화할 도구를 찾을 수 없습니다.', 404);
   const level = tool.level;
@@ -320,7 +442,11 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
       throw new GameError(
         'not_enough_materials',
         `강화 재료가 부족합니다. ${mat.name} ${mat.qty}개 필요 (보유 ${have})` +
-          (mat.job_name ? ` · ${mat.job_name}에게 구해야 합니다.` : ''),
+          (mat.job_name
+            ? mat.job === user.job
+              ? ' · 직접 모아야 합니다.'
+              : ` · ${mat.job_name}에게 구해야 합니다.`
+            : ''),
         400,
         { item_key: mat.key, need: mat.qty, have, job: mat.job },
       );
@@ -393,19 +519,29 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
 export async function craft(env, user, toolType, now) {
   if (user.job !== 'blacksmith') throw new GameError('not_blacksmith', '도구 제작은 대장장이만 할 수 있습니다.', 403);
   if (!TOOLS[toolType]) throw new GameError('bad_tool', '알 수 없는 도구입니다.');
+  const recipe = CRAFT_RECIPES[toolType];
+  if (!recipe) throw new GameError('bad_tool', '제작법이 없는 도구입니다.');
   if (user.coins < CRAFT_COST_COINS) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${CRAFT_COST_COINS})`);
-  for (const [key, qty] of Object.entries(CRAFT_MATERIALS)) {
-    if ((await itemQty(env, user.id, key)) < qty) {
-      throw new GameError('not_enough_materials', `${ITEMS[key].name}이(가) 부족합니다. (필요 ${qty})`);
+  for (const [key, qty] of Object.entries(recipe)) {
+    const have = await itemQty(env, user.id, key);
+    if (have < qty) {
+      const job = GROUP_JOB[ITEMS[key].group] || null;
+      throw new GameError(
+        'not_enough_materials',
+        `${ITEMS[key].name}이(가) 부족합니다. (필요 ${qty} · 보유 ${have})` +
+          (job && job !== user.job ? ` · ${JOBS[job].name}에게 구해야 합니다.` : ''),
+        400,
+        { item_key: key, need: qty, have, job },
+      );
     }
   }
   const checks = [{ sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, CRAFT_COST_COINS] }];
-  for (const [key, qty] of Object.entries(CRAFT_MATERIALS)) {
-    checks.push({ sql: `(SELECT qty FROM inventory WHERE user_id=? AND item_key='${key}') >= ?`, params: [user.id, qty] });
+  for (const [key, qty] of Object.entries(recipe)) {
+    checks.push({ sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= ?', params: [user.id, key, qty] });
   }
   const statements = guards(env, checks);
   statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', CRAFT_COST_COINS, user.id));
-  for (const [key, qty] of Object.entries(CRAFT_MATERIALS)) statements.push(addItemStmt(env, user.id, key, -qty));
+  for (const [key, qty] of Object.entries(recipe)) statements.push(addItemStmt(env, user.id, key, -qty));
   statements.push(
     q(env, 'INSERT INTO tools(owner_id, tool_type, level, listed, created_at) VALUES(?,?,0,0,?) RETURNING id', user.id, toolType, now),
   );
@@ -419,8 +555,324 @@ export async function craft(env, user, toolType, now) {
     level: 0,
     name: TOOLS[toolType].name,
     icon: TOOLS[toolType].icon,
-    cost: { coins: CRAFT_COST_COINS, ...CRAFT_MATERIALS },
+    cost: { coins: CRAFT_COST_COINS, ...recipe },
   };
+}
+
+/** 농부의 포션 양조 — 밀·호박으로 체력 포션을 만든다. */
+export async function craftPotion(env, user, now) {
+  if (user.job !== 'farmer') {
+    throw new GameError('not_farmer', '포션 양조는 농부만 할 수 있습니다.', 403);
+  }
+  for (const [key, qty] of Object.entries(POTION_RECIPE)) {
+    const have = await itemQty(env, user.id, key);
+    if (have < qty) {
+      throw new GameError('not_enough_materials', `${ITEMS[key].name}이(가) 부족합니다. (필요 ${qty} · 보유 ${have})`, 400, {
+        item_key: key,
+        need: qty,
+        have,
+      });
+    }
+  }
+  const checks = Object.entries(POTION_RECIPE).map(([key, qty]) => ({
+    sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= ?',
+    params: [user.id, key, qty],
+  }));
+  const statements = guards(env, checks);
+  for (const [key, qty] of Object.entries(POTION_RECIPE)) {
+    statements.push(addItemStmt(env, user.id, key, -qty));
+    statements.push(guardStmt(env, '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= 0', [user.id, key]));
+  }
+  statements.push(addItemStmt(env, user.id, 'potion', POTION_YIELD));
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'potion', String(POTION_YIELD), now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '재료가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return {
+    item_key: 'potion',
+    name: ITEMS.potion.name,
+    icon: ITEMS.potion.icon,
+    made: POTION_YIELD,
+    cost: { ...POTION_RECIPE },
+  };
+}
+
+/** 용사가 기절했을 때 체력 포션을 마셔 즉시 회복한다. */
+export async function drinkPotion(env, user, now) {
+  if (user.job !== 'warrior') {
+    throw new GameError('not_warrior', '체력 포션은 용사만 마실 수 있습니다.', 403);
+  }
+  const have = await itemQty(env, user.id, 'potion');
+  if (have < 1) {
+    throw new GameError('not_enough_materials', ACTIVITY_SUPPLY_HINT.potion, 400, {
+      item_key: 'potion',
+      need: 1,
+      have,
+      job: 'farmer',
+    });
+  }
+  const statements = guards(env, [
+    { sql: "(SELECT qty FROM inventory WHERE user_id=? AND item_key='potion') >= 1", params: [user.id] },
+  ]);
+  statements.push(addItemStmt(env, user.id, 'potion', -1));
+  statements.push(guardStmt(env, "(SELECT qty FROM inventory WHERE user_id=? AND item_key='potion') >= 0", [user.id]));
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'potion_drink', '1', now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '상태가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return { item_key: 'potion', name: ITEMS.potion.name, icon: ITEMS.potion.icon, left: have - 1 };
+}
+
+/* ------------------------------------------------------------------ 농부 방치형 농장 */
+/**
+ * 운영 중인 D1에는 farm 테이블이 없으므로, 처음 농장 API를 건드릴 때
+ * CREATE TABLE IF NOT EXISTS를 자동으로 실행한다(수동 마이그레이션 불필요).
+ */
+const FARM_SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS farm_state (' +
+    'user_id INTEGER PRIMARY KEY, plots INTEGER NOT NULL, crops TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS farm_plots (' +
+    'user_id INTEGER NOT NULL, plot INTEGER NOT NULL, crop TEXT NOT NULL, ' +
+    'planted_at INTEGER NOT NULL, ready_at INTEGER NOT NULL, PRIMARY KEY(user_id, plot))',
+];
+const farmReady = new WeakSet();
+
+export async function ensureFarmTables(env) {
+  if (farmReady.has(env.DB)) return;
+  for (const sql of FARM_SCHEMA) await run(env, sql);
+  farmReady.add(env.DB);
+}
+
+async function farmStateRow(env, user) {
+  await ensureFarmTables(env);
+  await run(
+    env,
+    'INSERT OR IGNORE INTO farm_state(user_id, plots, crops) VALUES(?,?,?)',
+    user.id,
+    FARM_START_PLOTS,
+    'wheat',
+  );
+  const row = await first(env, 'SELECT * FROM farm_state WHERE user_id=?', user.id);
+  const crops = String(row.crops || 'wheat').split(',').filter(Boolean);
+  return { ...row, crops };
+}
+
+function cropList(unlocked) {
+  return FARM_CROP_ORDER.map((key) => ({
+    key,
+    name: FARM_CROPS[key].name,
+    icon: FARM_CROPS[key].icon,
+    grow_sec: FARM_CROPS[key].grow_sec,
+    unlock_cost: FARM_CROPS[key].unlock_cost,
+    unlocked: unlocked.includes(key),
+  }));
+}
+
+export async function farmState(env, user, now) {
+  const state = await farmStateRow(env, user);
+  const rows = await all(env, 'SELECT * FROM farm_plots WHERE user_id=? ORDER BY plot', user.id);
+  const byPlot = new Map(rows.map((r) => [r.plot, r]));
+  const plots = Array.from({ length: state.plots }, (_, plot) => {
+    const row = byPlot.get(plot);
+    if (!row) return { plot, crop: null, name: null, icon: null, ready_at: null, ready: false, remaining_ms: 0 };
+    const crop = FARM_CROPS[row.crop] || null;
+    const remaining = Math.max(0, row.ready_at - now);
+    return {
+      plot,
+      crop: row.crop,
+      name: crop ? crop.name : row.crop,
+      icon: crop ? crop.icon : '❔',
+      planted_at: row.planted_at,
+      ready_at: row.ready_at,
+      ready: remaining <= 0,
+      remaining_ms: remaining,
+    };
+  });
+  const nextPlots = state.plots < FARM_MAX_PLOTS ? state.plots + 1 : null;
+  return {
+    job_ok: user.job === 'farmer',
+    plots,
+    max_plots: FARM_MAX_PLOTS,
+    expand: nextPlots ? { plots: nextPlots, cost: FARM_PLOT_COST[nextPlots] } : null,
+    crops: cropList(state.crops),
+    dung: await itemQty(env, user.id, 'monster_dung'),
+    bait: await itemQty(env, user.id, 'bait'),
+    bait_chance: FARM_BAIT_CHANCE,
+  };
+}
+
+export async function farmPlant(env, user, { plot, crop }, now) {
+  if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  const state = await farmStateRow(env, user);
+  const plotIndex = Number(plot);
+  if (!Number.isInteger(plotIndex) || plotIndex < 0 || plotIndex >= state.plots) {
+    throw new GameError('bad_plot', '없는 밭입니다.');
+  }
+  const cropKey = String(crop || 'wheat');
+  const meta = FARM_CROPS[cropKey];
+  if (!meta) throw new GameError('bad_crop', '심을 수 없는 작물입니다.');
+  if (!state.crops.includes(cropKey)) {
+    throw new GameError('locked_crop', `${meta.name}은(는) 아직 해금되지 않았습니다.`);
+  }
+  const occupied = await first(env, 'SELECT 1 AS x FROM farm_plots WHERE user_id=? AND plot=?', user.id, plotIndex);
+  if (occupied) throw new GameError('occupied', '이미 자라고 있는 밭입니다.');
+  const have = await itemQty(env, user.id, 'monster_dung');
+  if (have < FARM_PLANT_DUNG) {
+    throw new GameError('not_enough_materials', '비료(몬스터 배설물)가 부족합니다. 용사에게 의뢰하거나 장터에서 구하세요.', 400, {
+      item_key: 'monster_dung',
+      need: FARM_PLANT_DUNG,
+      have,
+      job: 'warrior',
+    });
+  }
+  const readyAt = now + meta.grow_sec * 1000;
+  const statements = guards(env, [
+    { sql: "(SELECT job FROM users WHERE id=?) = 'farmer'", params: [user.id] },
+    { sql: 'NOT EXISTS(SELECT 1 FROM farm_plots WHERE user_id=? AND plot=?)', params: [user.id, plotIndex] },
+    {
+      sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= ?',
+      params: [user.id, 'monster_dung', FARM_PLANT_DUNG],
+    },
+  ]);
+  statements.push(addItemStmt(env, user.id, 'monster_dung', -FARM_PLANT_DUNG));
+  statements.push(guardStmt(env, '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= 0', [user.id, 'monster_dung']));
+  statements.push(
+    q(
+      env,
+      'INSERT INTO farm_plots(user_id, plot, crop, planted_at, ready_at) VALUES(?,?,?,?,?)',
+      user.id,
+      plotIndex,
+      cropKey,
+      now,
+      readyAt,
+    ),
+  );
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'farm_plant', cropKey, now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '밭 상태가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return {
+    plot: plotIndex,
+    crop: cropKey,
+    name: meta.name,
+    icon: meta.icon,
+    ready_at: readyAt,
+    grow_sec: meta.grow_sec,
+  };
+}
+
+export async function farmHarvest(env, user, { plot } = {}, now, rng = defaultRng) {
+  if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  await farmStateRow(env, user);
+  const rows = await all(env, 'SELECT * FROM farm_plots WHERE user_id=? AND ready_at<=? ORDER BY plot', user.id, now);
+  let targets = rows;
+  if (plot != null) {
+    const idx = Number(plot);
+    targets = rows.filter((r) => r.plot === idx);
+  }
+  if (!targets.length) throw new GameError('not_ready', '아직 다 자란 밭이 없습니다.', 400);
+
+  const harvested = [];
+  const statements = [];
+  for (const row of targets) {
+    const meta = FARM_CROPS[row.crop];
+    if (!meta) continue;
+    const [lo, hi] = meta.qty;
+    const qty = lo + Math.floor(rng.random() * (hi - lo + 1));
+    const entry = { plot: row.plot, crop: row.crop, name: meta.name, icon: meta.icon, qty, bait: 0 };
+    if (rng.random() < FARM_BAIT_CHANCE) {
+      entry.bait = 1 + (rng.random() < 0.35 ? 1 : 0);
+    }
+    harvested.push(entry);
+    statements.push(
+      guardStmt(env, 'EXISTS(SELECT 1 FROM farm_plots WHERE user_id=? AND plot=? AND ready_at<=?)', [
+        user.id,
+        row.plot,
+        now,
+      ]),
+    );
+    statements.push(q(env, 'DELETE FROM farm_plots WHERE user_id=? AND plot=?', user.id, row.plot));
+    statements.push(addItemStmt(env, user.id, meta.item, qty));
+    if (entry.bait) statements.push(addItemStmt(env, user.id, 'bait', entry.bait));
+  }
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'farm_harvest', String(harvested.length), now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '밭 상태가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return {
+    harvested,
+    bait: harvested.reduce((s, h) => s + h.bait, 0),
+  };
+}
+
+export async function farmExpand(env, user, now) {
+  if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  const state = await farmStateRow(env, user);
+  if (state.plots >= FARM_MAX_PLOTS) throw new GameError('max_plots', `밭은 최대 ${FARM_MAX_PLOTS}칸입니다.`);
+  const next = state.plots + 1;
+  const cost = FARM_PLOT_COST[next];
+  if (user.coins < cost) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${cost})`);
+  const statements = guards(env, [
+    { sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, cost] },
+    { sql: '(SELECT plots FROM farm_state WHERE user_id=?) = ?', params: [user.id, state.plots] },
+  ]);
+  statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', cost, user.id));
+  statements.push(q(env, 'UPDATE farm_state SET plots=? WHERE user_id=?', next, user.id));
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'farm_expand', String(next), now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '밭 상태가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return { plots: next, cost };
+}
+
+export async function farmUnlock(env, user, cropKey, now) {
+  if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  const meta = FARM_CROPS[String(cropKey || '')];
+  if (!meta) throw new GameError('bad_crop', '없는 작물입니다.');
+  const state = await farmStateRow(env, user);
+  if (state.crops.includes(String(cropKey))) throw new GameError('already_unlocked', '이미 해금된 작물입니다.');
+  const cost = meta.unlock_cost;
+  if (user.coins < cost) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${cost})`);
+  const before = state.crops.join(',');
+  const after = [...state.crops, String(cropKey)].join(',');
+  const statements = guards(env, [
+    { sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, cost] },
+    { sql: '(SELECT crops FROM farm_state WHERE user_id=?) = ?', params: [user.id, before] },
+  ]);
+  statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', cost, user.id));
+  statements.push(q(env, 'UPDATE farm_state SET crops=? WHERE user_id=?', after, user.id));
+  statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'farm_unlock', String(cropKey), now));
+  try {
+    await batch(env, statements);
+  } catch (_err) {
+    throw new GameError('state_changed', '밭 상태가 바뀌었습니다. 새로고침 후 다시 시도하세요.', 409);
+  }
+  return { crop: String(cropKey), name: meta.name, icon: meta.icon, cost };
+}
+
+/** 용사 클리커용 현재 검 등급의 몬스터 목록 */
+export function monsterTable(level) {
+  const lv = Math.max(0, Math.min(MAX_TOOL_LEVEL, level));
+  const odds = activityPreview('warrior', lv);
+  return MONSTERS.map(([key, name, coins], index) => ({
+    key,
+    name,
+    coins,
+    hp: MONSTER_HP[key] || 20,
+    risk: MONSTER_RISK[key] || '보통',
+    tier: index,
+    chance: odds[index] ? odds[index].chance : 0,
+  }));
 }
 
 export async function changeJob(env, user, job, now) {
@@ -431,6 +883,8 @@ export async function changeJob(env, user, job, now) {
   }
   const statements = guards(env, [{ sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, JOB_CHANGE_COST] }]);
   statements.push(q(env, 'UPDATE users SET coins=coins-?, job=? WHERE id=?', JOB_CHANGE_COST, job, user.id));
+  const starterKey = ACTIVITY_SUPPLY[job];
+  if (starterKey) statements.push(addItemStmt(env, user.id, starterKey, STARTER_SUPPLY_QTY));
   statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'job_change', job, now));
   try {
     await batch(env, statements);
@@ -511,8 +965,12 @@ export async function shopSell(env, user, itemKey, qtyArg, now) {
 
 export async function shopSellAll(env, user, groups, now) {
   const allowed = new Set(Array.isArray(groups) && groups.length ? groups : ['fish', 'crop']);
+  // 미끼는 낚시꾼에게 넘길 순환 재료라 '전부 팔기'에서 제외한다.
+  const keep = new Set(['bait']);
   const rows = await all(env, 'SELECT item_key, qty FROM inventory WHERE user_id=? AND qty>0', user.id);
-  const sellable = rows.filter((r) => ITEMS[r.item_key] && allowed.has(ITEMS[r.item_key].group) && ITEMS[r.item_key].sell);
+  const sellable = rows.filter(
+    (r) => ITEMS[r.item_key] && allowed.has(ITEMS[r.item_key].group) && ITEMS[r.item_key].sell && !keep.has(r.item_key),
+  );
   if (!sellable.length) return { sold: {}, earned: 0 };
   let earned = 0;
   const sold = {};
@@ -835,7 +1293,11 @@ export function publicConfig(cdMs = COOLDOWN_MS) {
     max_listings: MAX_MARKET_LISTINGS,
     cooldown: Math.round((cdMs / 1000) * 100) / 100,
     tool_shop_price: TOOL_SHOP_PRICE,
-    craft: { coins: CRAFT_COST_COINS, materials: CRAFT_MATERIALS },
+    craft: { coins: CRAFT_COST_COINS, recipes: CRAFT_RECIPES },
+    potion: { recipe: POTION_RECIPE, yield: POTION_YIELD },
+    activity_supply: ACTIVITY_SUPPLY,
+    starter_supply: STARTER_SUPPLY_QTY,
+    enhance_blacksmith_only: true,
     jobs: Object.fromEntries(
       Object.entries(JOBS).map(([key, job]) => [
         key,
@@ -854,6 +1316,39 @@ export function publicConfig(cdMs = COOLDOWN_MS) {
     tools: TOOLS,
     items: ITEMS,
     groups: GROUPS,
+    group_job: GROUP_JOB,
+    hunt_drops: {
+      bait: BAIT_DROP_CHANCE,
+      dung: DUNG_DROP_CHANCE,
+      bone: BONE_DROP_CHANCE,
+      scale: SCALE_DROP,
+    },
+    mining_grades: MINING_GRADES,
+    fishing_rounds: FISHING_ROUNDS,
+    monsters: MONSTERS.map(([key, name, coins]) => ({
+      key,
+      name,
+      coins,
+      hp: MONSTER_HP[key],
+      risk: MONSTER_RISK[key],
+      counter: COUNTER_DAMAGE[key],
+    })),
+    warrior: {
+      hp_base: WARRIOR_HP_BASE,
+      hp_per_level: WARRIOR_HP_PER_LEVEL,
+      counter_every: WARRIOR_COUNTER_EVERY,
+      counter_damage: COUNTER_DAMAGE,
+      stun_ms: STUN_MS,
+    },
+    farm: {
+      start_plots: FARM_START_PLOTS,
+      max_plots: FARM_MAX_PLOTS,
+      plot_cost: FARM_PLOT_COST,
+      crops: FARM_CROPS,
+      crop_order: FARM_CROP_ORDER,
+      plant_dung: FARM_PLANT_DUNG,
+      bait_chance: FARM_BAIT_CHANCE,
+    },
     enhance_steps: Object.fromEntries(
       Object.entries(ENHANCE_STEPS).map(([level, step]) => [
         level,
@@ -861,6 +1356,7 @@ export function publicConfig(cdMs = COOLDOWN_MS) {
           coins: step[0],
           stones: step[1],
           extra: enhanceExtraList('hammer', Number(level)),
+          extras: enhanceExtraByTool(Number(level)),
           base: enhanceDistribution(Number(level) - 1, 0),
           blacksmith: enhanceDistribution(Number(level) - 1, 10),
         },
@@ -882,6 +1378,7 @@ export async function enhanceTable(env) {
         coins: step[0],
         stones: step[1],
         extra: enhanceExtraList('hammer', Number(level)),
+        extras: enhanceExtraByTool(Number(level)),
         base: enhanceDistribution(Number(level) - 1, 0),
         blacksmith: enhanceDistribution(Number(level) - 1, 10),
       },
