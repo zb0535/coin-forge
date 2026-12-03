@@ -87,7 +87,7 @@ npm run dev:local        # http://localhost:8788 (DB: .local/coinforge.db)
 ### 2-3. 테스트
 
 ```bash
-npm test     # node --test, 61개 (가입/로그인, 4직업 활동·소모 자원, 미니게임 판정, 농장, 강화, 순환 재료, 장터, 의뢰, HTTP API)
+npm test     # node --test, 63개 (가입/로그인, 4직업 활동·소모 자원, 미니게임 판정, 농장, 강화, 순환 재료, 장터, 의뢰, HTTP API)
 ```
 
 D1의 `prepare/bind/first/all/run/batch`를 그대로 구현한 어댑터로 **실제 SQL과 배치 트랜잭션**을
@@ -163,7 +163,7 @@ coin-forge/
 │   └── favicon.svg
 ├── test/
 │   ├── d1-shim.js         # node:sqlite 기반 D1 호환 어댑터
-│   └── game.test.js       # 61개 테스트
+│   └── game.test.js       # 63개 테스트
 └── scripts/dev-server.js  # wrangler 없이 돌리는 로컬 서버
 ```
 

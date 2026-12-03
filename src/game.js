@@ -255,6 +255,13 @@ function toolPayload(row, job, invMap) {
 }
 
 export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
+  // 순환 자원이 아예 없는 기존 계정(이번 업데이트 전 가입)에게는 한 번만 스타터 키트를 준다.
+  // 다 써서 0이 된 경우는 행이 남아 있으므로 다시 지급되지 않는다.
+  const starterKey = ACTIVITY_SUPPLY[user.job];
+  if (starterKey) {
+    const row = await first(env, 'SELECT qty FROM inventory WHERE user_id=? AND item_key=?', user.id, starterKey);
+    if (!row) await addItemStmt(env, user.id, starterKey, STARTER_SUPPLY_QTY).run();
+  }
   const [toolRows, invRows, online] = await Promise.all([
     all(env, 'SELECT * FROM tools WHERE owner_id=? AND listed=0 ORDER BY level DESC, id', user.id),
     all(env, 'SELECT item_key, qty FROM inventory WHERE user_id=? AND qty>0 ORDER BY item_key', user.id),

@@ -242,6 +242,19 @@ test('용사는 포션을 마셔 기절에서 즉시 회복한다', async () => 
   );
 });
 
+test('기존 계정도 처음 한 번은 직업 소모품을 받는다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '복귀자', 'fisher');
+  await q(env, 'DELETE FROM inventory WHERE user_id=?', user.id).run();
+  const me = await G.serializeUser(env, await getUser(env, user.id), 1000, 0);
+  assert.equal(me.supply.key, 'bait');
+  assert.equal(me.supply.qty, C.STARTER_SUPPLY_QTY);
+  // 다 써서 0이 되면 다시 주지 않는다.
+  await q(env, "UPDATE inventory SET qty=0 WHERE user_id=? AND item_key='bait'", user.id).run();
+  const me2 = await G.serializeUser(env, await getUser(env, user.id), 2000, 0);
+  assert.equal(me2.supply.qty, 0);
+});
+
 /* ================================================================== 농부 방치형 농장 */
 
 test('농장: 심기 → 방치 → 수확, 밭 확장·작물 해금', async () => {
