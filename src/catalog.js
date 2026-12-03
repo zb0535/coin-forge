@@ -125,6 +125,65 @@ export const CRAFT_RECIPES = {
 export const POTION_RECIPE = { wheat: 2, pumpkin: 1 };
 export const POTION_YIELD = 2;
 
+/* ------------------------------------------------------- 4인 방 · 환생 */
+
+/** 한 방의 정원 — 4직업 각 1명. */
+export const ROOM_SIZE = 4;
+/** 방 코드 길이(영문 대문자 + 숫자, 혼동되는 글자는 뺀다). */
+export const ROOM_CODE_LENGTH = 6;
+/** 환생 코인 강화 최대 레벨과 레벨별 소모량. */
+export const REBIRTH_MAX_LEVEL = 5;
+export const REBIRTH_UPGRADE_COSTS = [2, 3, 4, 5, 6];
+/** 진행도가 아무리 낮아도 이만큼은 환생 코인 풀로 나온다. */
+export const REBIRTH_BASE_POOL = 4;
+/** 낚시꾼 줄다리기 기본 제한 시간 — 환생 레벨마다 +150ms. */
+export const TUG_WINDOW_MS = 1800;
+
+/**
+ * 직업별 영구 환생 효과.
+ *   🔨 대장장이 — 강화 성공률 +2%p/L, 강화·제작 코인 -5%/L
+ *   🎣 낚시꾼  — 희귀 어종 확률 +5%p/L, 줄다리기 판정 +150ms/L
+ *   🌾 농부    — 작물 성장 시간 -10%/L, 수확 미끼 확률 +6%p/L
+ *   ⚔️ 용사    — 공격력 +3/L, 최대 HP +20/L, 배설물·용의 비늘 드랍 +5%p/L
+ */
+export function rebirthEffects(job, level) {
+  const lv = Math.max(0, Math.min(REBIRTH_MAX_LEVEL, Number(level) || 0));
+  return {
+    level: lv,
+    enhance_bonus: job === 'blacksmith' ? 2 * lv : 0,
+    cost_discount: job === 'blacksmith' ? Math.round(0.05 * lv * 100) / 100 : 0,
+    rare_bonus: job === 'fisher' ? Math.round(0.05 * lv * 100) / 100 : 0,
+    tug_extra_ms: job === 'fisher' ? 150 * lv : 0,
+    grow_speedup: job === 'farmer' ? Math.round(0.1 * lv * 100) / 100 : 0,
+    bait_bonus: job === 'farmer' ? Math.round(0.06 * lv * 100) / 100 : 0,
+    attack_bonus: job === 'warrior' ? 3 * lv : 0,
+    hp_bonus: job === 'warrior' ? 20 * lv : 0,
+    drop_bonus: job === 'warrior' ? 0.05 * lv : 0,
+  };
+}
+
+/** 화면에 그대로 찍는 직업별 환생 버프 문구(현재 레벨 기준 값). */
+export function rebirthBuffLines(job, level) {
+  const lv = Math.max(0, Math.min(REBIRTH_MAX_LEVEL, Number(level) || 0));
+  if (job === 'blacksmith') {
+    return [`강화 성공률 +${2 * lv}%p`, `강화·제작 코인 -${5 * lv}%`];
+  }
+  if (job === 'fisher') {
+    return [`희귀 어종 확률 +${5 * lv}%p`, `줄다리기 판정 +${150 * lv}ms`];
+  }
+  if (job === 'farmer') {
+    return [`작물 성장 시간 -${10 * lv}%`, `수확 미끼 확률 +${6 * lv}%p`];
+  }
+  return [`공격력 +${3 * lv}`, `최대 HP +${20 * lv}`, `배설물·용의 비늘 드랍 +${5 * lv}%p`];
+}
+
+/** 환생 코인 강화를 한 단계 올릴 때 드는 코인. */
+export function rebirthUpgradeCost(level) {
+  const lv = Number(level) || 0;
+  if (lv >= REBIRTH_MAX_LEVEL) return null;
+  return REBIRTH_UPGRADE_COSTS[Math.max(0, lv)];
+}
+
 /* 의뢰 게시판 */
 export const MAX_OPEN_QUESTS = 6;
 export const QUEST_CLAIM_TTL_MS = 10 * 60 * 1000;
@@ -159,6 +218,30 @@ export function applyMiningGrade(result, grade, rng = defaultRng) {
 export function fishingLevel(level, hits) {
   const bonus = Math.max(0, Math.min(FISHING_ROUNDS, Number(hits) || 0));
   return Math.min(MAX_TOOL_LEVEL, level + bonus);
+}
+
+/**
+ * 희귀 드랍 가중치를 목표 비중까지 끌어올린다(나머지는 일반 드랍이 나눠 가진다).
+ * bonus 는 0~1 사이의 '확률 포인트'다(0.05 = +5%p).
+ */
+export function boostRare(entries, bonus) {
+  const add = Math.max(0, Math.min(0.9, Number(bonus) || 0));
+  if (!add) return entries;
+  const total = entries.reduce((s, e) => s + e.weight, 0) || 1;
+  const rare = entries.filter((e) => RARE_KEYS.has(e.key));
+  const common = entries.filter((e) => !RARE_KEYS.has(e.key));
+  if (!rare.length || !common.length) return entries;
+  const rareWeight = rare.reduce((s, e) => s + e.weight, 0);
+  const commonWeight = total - rareWeight;
+  const rareShare = rareWeight / total;
+  const targetShare = Math.min(0.9, rareShare + add);
+  const out = entries.map((e) => ({ ...e }));
+  const rareScale = targetShare / rareShare;
+  const commonScale = (1 - targetShare) / (1 - rareShare);
+  for (const e of out) {
+    e.weight *= RARE_KEYS.has(e.key) ? rareScale : commonScale;
+  }
+  return out;
 }
 
 /**
@@ -429,7 +512,7 @@ function weightedPick(entries, rng) {
   return entries[entries.length - 1];
 }
 
-export function activityPreview(job, level) {
+export function activityPreview(job, level, opts = {}) {
   const lv = Math.max(0, Math.min(MAX_TOOL_LEVEL, level));
   if (job === 'warrior') {
     const weights = MONSTER_WEIGHTS[lv];
@@ -443,8 +526,9 @@ export function activityPreview(job, level) {
   const rows = ACTIVITY_TABLES[job] || [];
   const t = lv / MAX_TOOL_LEVEL;
   const weighted = rows.map(([key, a, b]) => ({ key, weight: lerp(a, b, t) }));
-  const total = weighted.reduce((s, e) => s + e.weight, 0) || 1;
-  return weighted
+  const boosted = boostRare(weighted, job === 'fisher' ? opts.rare_bonus || 0 : 0);
+  const total = boosted.reduce((s, e) => s + e.weight, 0) || 1;
+  return boosted
     .filter((e) => e.key !== 'nothing')
     .map((e) => ({
       key: e.key,
@@ -454,19 +538,26 @@ export function activityPreview(job, level) {
     }));
 }
 
-/** 활동 1회 결과: { items: {key: qty}, coins, monster } */
-export function rollActivity(job, level, rng = defaultRng) {
+/** 활동 1회 결과: { items: {key: qty}, coins, monster }
+ *  opts.rare_bonus — 희귀 어종 확률 보정(환생, 낚시꾼)
+ *  opts.bait_bonus — 수확 미끼 확률 보정(환생, 농부)
+ *  opts.drop_bonus — 배설물·용의 비늘 확률 보정(환생, 용사)
+ */
+export function rollActivity(job, level, rng = defaultRng, opts = {}) {
   const lv = Math.max(0, Math.min(MAX_TOOL_LEVEL, level));
-  if (job === 'warrior') return rollHunt(lv, rng);
+  if (job === 'warrior') return rollHunt(lv, rng, opts);
 
   const rows = ACTIVITY_TABLES[job];
   const t = lv / MAX_TOOL_LEVEL;
-  const entries = rows.map(([key, a, b, qmin, qmax]) => ({
-    key,
-    weight: lerp(a, b, t),
-    qmin,
-    qmax,
-  }));
+  const entries = boostRare(
+    rows.map(([key, a, b, qmin, qmax]) => ({
+      key,
+      weight: lerp(a, b, t),
+      qmin,
+      qmax,
+    })),
+    job === 'fisher' ? opts.rare_bonus || 0 : 0,
+  );
   const picked = weightedPick(entries, rng);
   if (picked.key === 'nothing') return { items: {}, coins: 0, monster: null };
 
@@ -476,13 +567,14 @@ export function rollActivity(job, level, rng = defaultRng) {
   const qty = picked.qmin + Math.floor(rng.random() * (qmax - picked.qmin + 1));
   const items = { [picked.key]: qty };
   // 농부가 수확하면 미끼도 함께 나온다 — 낚시꾼에게 파는 순환 자원.
-  if (job === 'farmer' && rng.random() < BAIT_DROP_CHANCE) {
+  if (job === 'farmer' && rng.random() < Math.min(0.95, BAIT_DROP_CHANCE + (opts.bait_bonus || 0))) {
     items.bait = 1 + (rng.random() < 0.35 ? 1 : 0);
   }
   return { items, coins: 0, monster: null };
 }
 
-function rollHunt(level, rng = defaultRng) {
+function rollHunt(level, rng = defaultRng, opts = {}) {
+  const dropBonus = Math.max(0, Math.min(0.4, opts.drop_bonus || 0));
   const weights = MONSTER_WEIGHTS[level];
   const picked = weightedPick(weights.map((w, i) => ({ index: i, weight: w })), rng);
   const [, name, base] = MONSTERS[picked.index];
@@ -494,7 +586,8 @@ function rollHunt(level, rng = defaultRng) {
   if (rng.random() < 0.03 + 0.012 * level) items.mithril = 1;
   // 용의 비늘은 고블린 이상 몬스터부터, 검 등급이 높을수록 잘 나온다.
   if (picked.index >= 1) {
-    const scaleChance = SCALE_DROP.base + SCALE_DROP.per_level * level + SCALE_DROP.per_tier * (picked.index - 1);
+    const scaleChance =
+      SCALE_DROP.base + SCALE_DROP.per_level * level + SCALE_DROP.per_tier * (picked.index - 1) + dropBonus;
     if (rng.random() < Math.min(SCALE_DROP.max, scaleChance)) items.dragon_scale = 1;
   }
   // 마수 뼈는 슬라임·고블린처럼 약한 상대에게서도 나온다.
@@ -504,7 +597,7 @@ function rollHunt(level, rng = defaultRng) {
     if (rng.random() < boneChance) items.monster_bone = 1;
   }
   // 몬스터를 확률적으로 생포해 얻는 배설물 — 농부의 비료.
-  if (rng.random() < DUNG_DROP_CHANCE) {
+  if (rng.random() < Math.min(0.95, DUNG_DROP_CHANCE + dropBonus)) {
     items.monster_dung = 1 + (rng.random() < 0.35 ? 1 : 0);
   }
   return { items, coins, monster: name };

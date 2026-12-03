@@ -234,6 +234,10 @@
     clicker: null,
     fishing: false,
     busy: false,
+    screen: 'auth',
+    room: null,
+    joinJob: null,
+    sharesDraft: null,
   };
 
   /* ══════════════════════════════════════════════ API */
@@ -273,6 +277,7 @@
   /* ══════════════════════════════════════════════ 부팅 */
   async function boot() {
     $('#logoAnvil').innerHTML = pixelSvg('anvil', 62);
+    if ($('#lobbyAnvil')) $('#lobbyAnvil').innerHTML = pixelSvg('anvil', 54);
     $('#boardScroll').innerHTML = pixelSvg('scroll', 28);
     $('#fxHammer').innerHTML = pixelSvg('hammer', 64);
     $$('[data-px]').forEach((el) => { el.innerHTML = pixelSvg(el.dataset.px, Number(el.dataset.size) || 18); });
@@ -293,8 +298,16 @@
     showAuth();
   }
 
+  function hideScreens() {
+    ['#screen-auth', '#screen-lobby', '#screen-room', '#screen-rebirth', '#screen-game'].forEach((sel) => {
+      const el = $(sel);
+      if (el) el.classList.add('hidden');
+    });
+  }
+
   function showAuth() {
-    $('#screen-game').classList.add('hidden');
+    hideScreens();
+    state.screen = 'auth';
     $('#screen-auth').classList.remove('hidden');
   }
 
@@ -305,6 +318,8 @@
     state.actJob = null;
     state.farm = null;
     state.clicker = null;
+    state.room = null;
+    state.sharesDraft = null;
     if (document.body) delete document.body.dataset.job;
   }
 
@@ -382,22 +397,47 @@
     state.actJob = null;
     state.farm = null;
     state.clicker = null;
+    state.room = user.room || null;
     setTheme(user.job);
     $('#screen-auth').classList.add('hidden');
-    $('#screen-game').classList.remove('hidden');
-    switchTab('act');
-    renderAll();
+    routeToRoom();
     startCooldownTicker();
     startPolling();
+    startRoomPolling();
+  }
+
+  /* ── 방 상태에 따라 로비 / 대기실 / 환생 준비 / 게임으로 ── */
+  async function routeToRoom() {
+    if (!state.user) return;
+    const badge = state.user.room;
+    state.room = badge || null;
+    if (!badge) { showLobby(); return; }
+    if (badge.status === 'playing') { showGameScreen(); return; }
+    try {
+      const data = await api('/room');
+      state.room = data.room;
+    } catch (_e) { /* noop */ }
+    if (!state.room) { showLobby(); return; }
+    if (state.room.status === 'waiting') showRoom();
+    else if (state.room.status === 'rebirth_setup') showRebirth();
+    else if (state.room.status === 'playing') showGameScreen();
+    else showLobby();
   }
 
   function applyUser(user) {
     state.user = user;
+    if (user.room) {
+      // /me 는 요약(room badge)만 준다 — 화면이 들고 있던 멤버 목록은 유지하고 상태만 덮어쓴다.
+      const same = state.room && state.room.id === user.room.id;
+      state.room = { ...(same ? state.room : {}), ...user.room };
+    }
     setTheme(user.job);
     renderHeader();
+    renderRoomChip();
     if (state.actJob !== user.job) renderAct();
     else refreshAct();
     renderForge();
+    renderVoteBar();
     if (state.tab === 'market') {
       if (state.marketTab === 'quests' && state.quests) renderQuests();
       if (state.marketTab === 'buy') renderMarket();
@@ -430,6 +470,7 @@
     $('#toolChip').textContent = `${job.tool_name} +${eq ? eq.level : 0}`;
     const forgeLabel = document.querySelector('[data-tab="forge"] .tab-label');
     if (forgeLabel) forgeLabel.textContent = u.job === 'blacksmith' ? '강화·제작' : '장비';
+    renderRoomChip();
   }
 
   /* ══════════════════════════════════════════════ 탭 */
@@ -520,6 +561,7 @@
     const tool = myTool();
     const level = tool ? tool.level : 0;
     $('#actPips').innerHTML = pips(level);
+    if (u.job === 'warrior') syncClickerStats();
     $('#actToolName').innerHTML = `${esc(job.tool_name)} <span class="plus">+${level}</span>`;
     renderSupplyBar(u);
     renderJobPanel(u);
@@ -718,7 +760,8 @@
     const bar = $('#tugBar > i');
     if (bar) bar.style.width = '100%';
     const t0 = performance.now();
-    const limit = 1800;
+    // 환생(낚시꾼) 레벨마다 판정 시간이 +150ms 늘어난다.
+    const limit = state.user.tug_window_ms || 1800;
     const tick = (t) => {
       if (!state.fish || state.fish !== f || f.round !== round || f.answered) return;
       const p = Math.min(1, (t - t0) / limit);
@@ -937,9 +980,24 @@
     if (state.clicker && state.clicker.stunTimer) clearInterval(state.clicker.stunTimer);
     const w = state.config.warrior || {};
     const level = state.user.equipped_level || 0;
-    const wmax = (w.hp_base || 100) + level * (w.hp_per_level || 10);
+    // 서버가 계산한 최대 HP(검 등급 + 환생 HP 보너스)를 그대로 쓴다.
+    const wmax = state.user.max_hp || (w.hp_base || 100) + level * (w.hp_per_level || 10);
     state.clicker = { monster: null, hp: 0, maxHp: 0, whp: wmax, wmax, kills: 0, hits: 0, stunned: false, stunTimer: null };
     spawnMonster();
+  }
+
+  /** 환생 강화로 공격력·최대 HP가 바뀌면 클리커 수치도 갱신한다. */
+  function syncClickerStats() {
+    const c = state.clicker;
+    const u = state.user;
+    if (!c || !u || u.job !== 'warrior') return;
+    const wmax = u.max_hp || c.wmax;
+    if (wmax !== c.wmax) {
+      const ratio = c.wmax ? c.whp / c.wmax : 1;
+      c.wmax = wmax;
+      c.whp = Math.min(wmax, c.stunned ? c.whp : Math.round(wmax * ratio));
+    }
+    updateWarriorHp();
   }
 
   function spawnMonster() {
@@ -957,7 +1015,8 @@
     const c = state.clicker;
     if (!c || !c.monster) return;
     const m = c.monster;
-    const dmg = 5 + (state.user.equipped_level || 0) * 3;
+    // 서버가 계산한 공격력(검 등급 + 환생 공격력 보너스).
+    const dmg = state.user.attack || 5 + (state.user.equipped_level || 0) * 3;
     const drops = state.config.hunt_drops || {};
     const w = state.config.warrior || {};
     const panel = $('#gamePanel');
@@ -1414,6 +1473,7 @@
     }
     renderCycle();
     renderOddsTable();
+    renderRebirthCard();
   }
 
   /** 비대장장이 — 강화 실행 대신 의뢰·장터로 안내한다. */
@@ -2280,15 +2340,19 @@
     const u = state.user;
     const job = state.config.jobs[u.job];
     const others = Object.entries(state.config.jobs).filter(([k]) => k !== u.job);
+    const room = state.room;
+    const rb = u.rebirth || { coins: 0, level: 0, buffs: [] };
     $('#modalBody').innerHTML = `
         <h3>${esc(u.nickname)}</h3>
         <p>${job.icon} ${esc(job.name)} · 보유 ${fmt(u.coins)} 코인 · 도구 ${u.tools.length}개</p>
+        <p class="small">🪙 환생 코인 <b>${fmt(rb.coins)}</b> · ${esc(job.name)} 환생 Lv ${rb.level}</p>
+        ${room ? `<p class="small muted">방 ${esc(room.code)} · R${room.round} · ${room.status === 'playing' ? '진행 중' : room.status}</p>` : ''}
         <div class="divider"></div>
         <h3 style="font-size:14px">전직 <span class="muted small">${fmt(state.config.job_change_cost)} 코인</span></h3>
-        <p class="small">직업을 바꿔도 도구와 아이템은 그대로 남습니다.</p>
+        <p class="small">${room ? '방에서는 직업이 회차에 고정됩니다. 직업 변경은 환생 준비 화면에서 합니다.' : '직업을 바꿔도 도구와 아이템은 그대로 남습니다.'}</p>
         <div class="job-change">
           ${others.map(([key, j]) => `
-            <button class="job-card" data-jobchange="${key}" type="button">
+            <button class="job-card" data-jobchange="${key}" type="button" ${room ? 'disabled' : ''}>
               ${pixelSvg(TOOL_ICON[j.tool], 26)}
               <b>${j.icon} ${esc(j.name)}</b><small>${esc(j.tagline)}</small>
             </button>`).join('')}
@@ -2321,6 +2385,486 @@
 
   function closeModal() { $('#modal').classList.add('hidden'); }
 
+  /* ══════════════════════════════════════════════ 4인 방 · 환생 */
+  const JOB_ORDER = ['blacksmith', 'fisher', 'farmer', 'warrior'];
+  const jobIcon = (job) => (state.config.jobs[job] ? state.config.jobs[job].icon : '❔');
+  const jobName = (job) => (state.config.jobs[job] ? state.config.jobs[job].name : job);
+  const jobTool = (job) => (state.config.jobs[job] ? state.config.jobs[job].tool : 'hammer');
+
+  function showLobbyError(msg) {
+    const el = $('#lobbyError');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove('hidden');
+  }
+
+  function showLobby() {
+    hideScreens();
+    state.screen = 'lobby';
+    state.room = null;
+    $('#screen-lobby').classList.remove('hidden');
+    const u = state.user;
+    if (!u) return;
+    $('#lobbyNick').textContent = `${u.nickname} 님`;
+    $('#lobbyJob').textContent = `${jobIcon(u.job)} ${jobName(u.job)}`;
+    $('#lobbyError').classList.add('hidden');
+    $('#joinJobBox').classList.add('hidden');
+    state.joinJob = null;
+    $('#joinCode').value = '';
+  }
+
+  function renderJoinJobs(available) {
+    const box = $('#joinJobBox');
+    const wrap = $('#joinJobs');
+    if (!available || !available.length) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    wrap.innerHTML = available.map((j) => `
+      <button class="job-card ${state.joinJob === j ? 'selected' : ''}" data-joinjob="${j}" type="button">
+        ${pixelSvg(TOOL_ICON[jobTool(j)], 24)}
+        <b>${jobIcon(j)} ${esc(jobName(j))}</b>
+      </button>`).join('');
+    $$('[data-joinjob]', wrap).forEach((b) => {
+      b.onclick = () => { state.joinJob = b.dataset.joinjob; renderJoinJobs(available); };
+    });
+  }
+
+  async function createRoomNow() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms', { method: 'POST', body: {} });
+      state.user = data.user;
+      state.room = data.room;
+      setTheme(state.user.job);
+      toast(`방 <b>${esc(data.room.code)}</b> 을(를) 만들었습니다.`, 'gold');
+      showRoom();
+    } catch (e) { showLobbyError(e.message); } finally { state.busy = false; }
+  }
+
+  async function joinRoomByCode() {
+    const code = $('#joinCode').value.trim().toUpperCase();
+    if (code.length !== 6) return showLobbyError('방 코드는 영문·숫자 6자리입니다.');
+    if (state.busy) return;
+    state.busy = true;
+    $('#lobbyError').classList.add('hidden');
+    try {
+      const body = { code };
+      if (state.joinJob) body.job = state.joinJob;
+      const data = await api('/rooms/join', { method: 'POST', body });
+      state.user = data.user;
+      state.room = data.room;
+      setTheme(state.user.job);
+      showRoom();
+    } catch (e) {
+      const p = e.payload || {};
+      if (p.code === 'job_taken' && Array.isArray(p.available)) renderJoinJobs(p.available);
+      showLobbyError(e.message);
+    } finally { state.busy = false; }
+  }
+
+  /* ────────────── 대기실 ────────────── */
+  function showRoom() {
+    hideScreens();
+    state.screen = 'room';
+    $('#screen-room').classList.remove('hidden');
+    renderRoomScreen();
+    window.scrollTo({ top: 0 });
+  }
+
+  function renderRoomScreen() {
+    const room = state.room;
+    const u = state.user;
+    if (!room) return showLobby();
+    if (!u) return;
+    $('#roomHudIcon').innerHTML = pixelSvg(TOOL_ICON[jobTool(u.job)], 26);
+    $('#roomHudNick').textContent = u.nickname;
+    $('#roomHudJob').textContent = `${jobIcon(u.job)} ${jobName(u.job)} · 4인 방`;
+    $('#roomCoinValue').textContent = fmt(u.coins);
+    $('#roomCode').textContent = room.code;
+
+    const slots = [];
+    for (let i = 0; i < room.size; i += 1) {
+      const m = room.members[i];
+      if (!m) {
+        slots.push(`<div class="room-slot empty-slot">
+          <div class="slot-top"><span>${i + 1}번 자리</span></div>
+          <div class="slot-job">➕</div><div class="slot-nick">빈 자리</div>
+          <div class="muted small">코드를 기다리는 중</div></div>`);
+        continue;
+      }
+      slots.push(`<div class="room-slot filled ${m.me ? 'me' : ''}">
+        <div class="slot-top"><span>${i + 1}번 자리</span>${m.user_id === room.host_id ? '<span class="slot-host">방장</span>' : ''}</div>
+        <div class="slot-job">${m.job_icon}</div>
+        <div class="slot-nick">${esc(m.nickname)}${m.me ? ' (나)' : ''}</div>
+        <div class="muted small">${esc(m.job_name)}</div></div>`);
+    }
+    $('#roomSlots').innerHTML = slots.join('');
+
+    const pickable = room.pickable_jobs || [];
+    $('#roomJobs').innerHTML = JOB_ORDER.map((j) => {
+      const mine = u.job === j;
+      const ok = mine || pickable.includes(j);
+      return `<button class="job-card ${mine ? 'selected' : ''}" data-roomjob="${j}" type="button" ${ok ? '' : 'disabled'}>
+        ${pixelSvg(TOOL_ICON[jobTool(j)], 24)}
+        <b>${jobIcon(j)} ${esc(jobName(j))}</b>
+      </button>`;
+    }).join('');
+    $$('[data-roomjob]').forEach((b) => { b.onclick = () => changeRoomJobNow(b.dataset.roomjob); });
+
+    const hint = !room.full
+      ? `${room.count}/4명 모임 · 빈 직업: ${room.free_jobs.map(jobName).join(', ') || '없음'}`
+      : room.jobs_ready
+        ? (room.is_host ? '4명 준비 완료! 게임을 시작하세요.' : '4명 준비 완료 · 방장이 시작하기를 기다리는 중…')
+        : '직업이 겹칩니다. 4직업을 하나씩 맞춰 주세요.';
+    $('#roomHint').textContent = hint;
+    $('#startBtn').disabled = !room.can_start;
+    $('#startBtn').classList.toggle('hidden', !room.is_host);
+  }
+
+  async function changeRoomJobNow(job) {
+    if (state.busy || !state.room) return;
+    if (state.user.job === job) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/job', { method: 'POST', body: { job } });
+      state.user = data.user;
+      state.room = data.room;
+      setTheme(state.user.job);
+      renderRoomScreen();
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function startRoomNow() {
+    if (state.busy || !state.room || !state.room.can_start) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/start', { method: 'POST', body: {} });
+      state.room = data.room;
+      toast(`ROUND 1 시작! 4명이 각자 자기 자리에서 활동합니다.`, 'gold');
+      await refreshUser();
+      showGameScreen();
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function leaveRoomNow() {
+    if (state.busy) return;
+    if (!confirm('방을 나갈까요? 대기 중일 때만 나갈 수 있습니다.')) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/leave', { method: 'POST', body: {} });
+      state.user = data.user;
+      state.room = null;
+      showLobby();
+      toast('방을 나갔습니다.', '');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function copyRoomCode() {
+    const code = state.room ? state.room.code : '';
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      toast(`방 코드 <b>${esc(code)}</b> 복사됨`, 'good');
+    } catch (_e) {
+      toast(`방 코드: <b>${esc(code)}</b>`, '');
+    }
+  }
+
+  /* ────────────── 게임 화면 ────────────── */
+  function showGameScreen() {
+    hideScreens();
+    state.screen = 'game';
+    $('#screen-game').classList.remove('hidden');
+    switchTab(state.tab || 'act');
+    renderAll();
+    renderRoomChip();
+    renderVoteBar();
+  }
+
+  function renderRoomChip() {
+    const chip = $('#roomChip');
+    if (!chip) return;
+    if (state.room) {
+      chip.textContent = `${state.room.code} · R${state.room.round}`;
+      chip.classList.remove('hidden');
+    } else {
+      chip.classList.add('hidden');
+    }
+  }
+
+  /* ────────────── 환생 투표 배너 ────────────── */
+  function renderVoteBar() {
+    const bar = $('#voteBar');
+    const room = state.room;
+    if (!bar) return;
+    if (!state.user || !room || room.status !== 'playing') { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    const vote = room.vote;
+    if (vote && vote.status === 'open') {
+      const mine = vote.my_choice;
+      bar.innerHTML = `
+        <div class="vb-main"><b>🔄 환생 투표</b> · 찬성 <b>${vote.yes}/${vote.total}</b>명
+          <div class="small muted" style="color:#e6d0a3">코인 풀 ${fmt(vote.pool)} · 1명이라도 반대하면 부결</div></div>
+        ${mine
+          ? `<span class="vb-done">${mine === 'yes' ? '✅ 찬성함' : '❌ 반대함'}</span>`
+          : '<button class="yes" id="voteYes">찬성 ✅</button><button class="no" id="voteNo">반대 ❌</button>'}`;
+      if ($('#voteYes')) $('#voteYes').onclick = () => castVoteNow('yes');
+      if ($('#voteNo')) $('#voteNo').onclick = () => castVoteNow('no');
+      return;
+    }
+    if (room.is_host) {
+      bar.innerHTML = `
+        <div class="vb-main"><b>🔄 환생</b>
+          <div class="small" style="color:#e6d0a3">${vote && vote.status === 'rejected' ? '지난 투표는 부결되었습니다.' : '방 진행도만큼 환생 코인을 4명이 나눠 갖습니다.'}</div></div>
+        <button class="yes" id="voteOpen">환생 투표 올리기</button>`;
+      $('#voteOpen').onclick = openVoteNow;
+      return;
+    }
+    bar.innerHTML = `<div class="vb-main"><b>🔄 환생</b><div class="small" style="color:#e6d0a3">방장이 환생 투표를 올리면 전원 찬성으로 진행합니다.</div></div>`;
+  }
+
+  async function openVoteNow() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/vote', { method: 'POST', body: {} });
+      state.room = data.room;
+      renderVoteBar();
+      toast(`환생 투표를 올렸습니다 · 코인 풀 <b>${fmt(data.pool)}</b>`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  async function castVoteNow(choice) {
+    if (state.busy) return;
+    if (choice === 'no' && !confirm('반대하면 이번 환생은 부결됩니다. 그래도 반대할까요?')) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/vote/ballot', { method: 'POST', body: { choice } });
+      state.room = data.room;
+      renderVoteBar();
+      if (data.result === 'rejected') toast('❌ 반대가 나와 환생이 부결되었습니다. 계속 진행합니다.', 'bad');
+      else if (data.result === 'passed') {
+        toast('✅ 전원 찬성! 환생 준비로 넘어갑니다.', 'gold');
+        showRebirth();
+      } else toast(choice === 'yes' ? '찬성표를 던졌습니다.' : '반대표를 던졌습니다.', '');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  /* ────────────── 환생 준비: 배분 · 직업 ────────────── */
+  function showRebirth() {
+    hideScreens();
+    state.screen = 'rebirth';
+    state.sharesDraft = null;
+    $('#screen-rebirth').classList.remove('hidden');
+    renderRebirthScreen();
+    window.scrollTo({ top: 0 });
+  }
+
+  function renderRebirthScreen() {
+    const room = state.room;
+    const u = state.user;
+    if (!room) return showLobby();
+    if (!u) return;
+    $('#rbHudIcon').innerHTML = pixelSvg(TOOL_ICON[jobTool(u.job)], 26);
+    $('#rbHudNick').textContent = u.nickname;
+    $('#rbHudJob').textContent = `${jobIcon(u.job)} ${jobName(u.job)} · R${room.round} 완료`;
+    $('#rbCoinValue').textContent = fmt(u.coins);
+    $('#rbRound').textContent = room.round;
+    $('#rbPool').textContent = fmt(room.pool);
+    const p = room.progress || {};
+    $('#rbProgress').innerHTML = [
+      ['도구 강화', p.tools], ['코인', p.coins], ['농장', p.farm],
+      ['활동', p.acts], ['거래', p.trades], ['의뢰', p.quests],
+    ].map(([label, v]) => `<span>${label}<b>${fmt(v || 0)}</b></span>`).join('');
+
+    if (!state.sharesDraft || state.sharesDraft.roomId !== room.id) {
+      state.sharesDraft = {
+        roomId: room.id,
+        shares: Object.fromEntries(room.members.map((m) => [m.user_id, m.share])),
+        jobs: Object.fromEntries(room.members.map((m) => [m.user_id, m.next_job])),
+      };
+    }
+    const draft = state.sharesDraft;
+
+    $('#rbHostTag').textContent = room.is_host ? '방장이 배분합니다' : '방장이 배분 중';
+    $('#rbMembers').innerHTML = room.members.map((m) => {
+      const share = draft.shares[m.user_id] != null ? draft.shares[m.user_id] : m.share;
+      const shareCtl = room.is_host
+        ? `<div class="rb-share-ctl">
+             <button type="button" data-share-dec="${m.user_id}">−</button>
+             <input type="number" min="0" step="1" inputmode="numeric" data-share="${m.user_id}" value="${share}" />
+             <button type="button" data-share-inc="${m.user_id}">+</button>
+           </div>`
+        : `<span class="rb-share">🪙 ${fmt(share)}</span>`;
+      const jobSelect = room.is_host
+        ? `<select data-jobpick="${m.user_id}">${JOB_ORDER.map((j) => `<option value="${j}" ${(draft.jobs[m.user_id] === j) ? 'selected' : ''}>${jobIcon(j)} ${jobName(j)}</option>`).join('')}</select>`
+        : (m.me
+          ? `<select data-myjob="1">${JOB_ORDER.map((j) => `<option value="${j}" ${(draft.jobs[m.user_id] === j) ? 'selected' : ''}>${jobIcon(j)} ${jobName(j)}</option>`).join('')}</select>`
+          : `<span class="muted small">${jobIcon(draft.jobs[m.user_id])} ${esc(jobName(draft.jobs[m.user_id]))}</span>`);
+      return `<div class="rb-row">
+        <div class="rb-who"><b>${esc(m.nickname)}${m.me ? ' (나)' : ''}${m.user_id === room.host_id ? ' 👑' : ''}</b>
+          <small>이번 직업 ${m.job_icon} ${esc(m.job_name)} · 누적 🪙 ${fmt(m.rebirth_coins)}</small></div>
+        ${shareCtl}
+        ${jobSelect}
+      </div>`;
+    }).join('');
+
+    const ids = room.members.map((m) => m.user_id);
+    const refreshSummary = () => {
+      const sum = ids.reduce((s, id) => s + Number(draft.shares[id] || 0), 0);
+      const uniq = new Set(ids.map((id) => draft.jobs[id])).size === ids.length;
+      const ok = sum === room.pool && uniq && ids.length === room.size;
+      $('#rbShareSum').className = 'rb-sum ' + (sum === room.pool ? 'ok' : 'bad');
+      $('#rbShareSum').innerHTML = `배분 합계 <b>${fmt(sum)}</b> / ${fmt(room.pool)} · 다음 직업 ${uniq ? '4직업 OK' : '중복 있음'}`;
+      $('#rbStartBtn').disabled = !(room.is_host && ok);
+    };
+    refreshSummary();
+    $('#rbStartBtn').classList.toggle('hidden', !room.is_host);
+    $('#rbEvenBtn').classList.toggle('hidden', !room.is_host);
+
+    if (room.is_host) {
+      $$('[data-share]').forEach((inp) => {
+        inp.oninput = () => {
+          draft.shares[Number(inp.dataset.share)] = Math.max(0, Math.floor(Number(inp.value) || 0));
+          refreshSummary();
+        };
+      });
+      $$('[data-share-inc]').forEach((b) => {
+        b.onclick = () => {
+          const id = Number(b.dataset.shareInc);
+          draft.shares[id] = Math.max(0, Number(draft.shares[id] || 0) + 1);
+          renderRebirthScreen();
+        };
+      });
+      $$('[data-share-dec]').forEach((b) => {
+        b.onclick = () => {
+          const id = Number(b.dataset.shareDec);
+          draft.shares[id] = Math.max(0, Number(draft.shares[id] || 0) - 1);
+          renderRebirthScreen();
+        };
+      });
+      $$('[data-jobpick]').forEach((sel) => {
+        sel.onchange = () => {
+          draft.jobs[Number(sel.dataset.jobpick)] = sel.value;
+          renderRebirthScreen();
+        };
+      });
+      $('#rbEvenBtn').onclick = () => {
+        const base = Math.floor(room.pool / room.size);
+        const rest = room.pool - base * room.size;
+        ids.forEach((id, i) => { draft.shares[id] = base + (i === 0 ? rest : 0); });
+        renderRebirthScreen();
+      };
+    } else {
+      $$('[data-myjob]').forEach((sel) => {
+        sel.onchange = () => setupMyJobNow(sel.value);
+      });
+    }
+  }
+
+  async function setupMyJobNow(job) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/setup/job', { method: 'POST', body: { job } });
+      state.room = data.room;
+      state.sharesDraft = null;
+      renderRebirthScreen();
+      toast(`다음 회차 직업: ${jobIcon(job)} ${jobName(job)}`, 'good');
+    } catch (e) { toast(esc(e.message), 'bad'); state.sharesDraft = null; renderRebirthScreen(); } finally { state.busy = false; }
+  }
+
+  async function startNewRoundNow() {
+    const room = state.room;
+    const draft = state.sharesDraft;
+    if (state.busy || !room || !draft || !room.is_host) return;
+    state.busy = true;
+    try {
+      await api('/rooms/setup', { method: 'POST', body: { shares: draft.shares, jobs: draft.jobs } });
+      const data = await api('/rooms/restart', { method: 'POST', body: {} });
+      state.user = data.user;
+      state.room = data.room;
+      state.sharesDraft = null;
+      setTheme(state.user.job);
+      toast(`새 회차 <b>ROUND ${data.round}</b> 시작! 모두 초기화되었습니다.`, 'gold');
+      showGameScreen();
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  /* ────────────── 환생 코인 강화 카드 ────────────── */
+  function renderRebirthCard() {
+    const el = $('#rebirthCard');
+    const u = state.user;
+    if (!el) return;
+    if (!u || !u.rebirth) { el.classList.add('hidden'); return; }
+    const rb = u.rebirth;
+    el.classList.remove('hidden');
+    el.innerHTML = `
+      <div class="rb-card-head">
+        <div><p class="eyebrow">환생 · ${esc(u.job_name)}</p><b>직업별 영구 강화</b></div>
+        <div class="rb-card-coins">🪙 <b>${fmt(rb.coins)}</b></div>
+      </div>
+      <div class="rb-buffs">${rb.buffs.map((b) => `<span>${esc(b)}</span>`).join('')}</div>
+      <div class="rb-lvl">${Array.from({ length: rb.max_level }, (_, i) => `<i class="${i < rb.level ? 'on' : ''}"></i>`).join('')}<span class="muted small">Lv ${rb.level}/${rb.max_level}</span></div>
+      <button class="rb-upgrade" id="rbUpgradeBtn" type="button" ${rb.next_cost == null || rb.coins < rb.next_cost ? 'disabled' : ''}>
+        ${rb.next_cost == null ? '최대 레벨' : `환생 코인 강화 · ${rb.next_cost}🪙`}
+      </button>
+      <p class="muted small">환생 코인은 4인 방 회차가 바뀌어도 남습니다. 직업을 바꿔도 직업별 레벨은 각각 남습니다.</p>`;
+    $('#rbUpgradeBtn').onclick = upgradeRebirthNow;
+  }
+
+  async function upgradeRebirthNow() {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const data = await api('/rebirth/upgrade', { method: 'POST', body: {} });
+      applyUser(data.user);
+      toast(`환생 강화! ${jobIcon(data.job)} ${jobName(data.job)} Lv ${data.level}`, 'gold');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
+  }
+
+  /* ────────────── 방 상태 폴링 ────────────── */
+  let roomTimer = null;
+  function startRoomPolling() {
+    if (roomTimer) return;
+    roomTimer = setInterval(pollRoom, 3000);
+  }
+
+  async function pollRoom() {
+    if (!state.user || document.hidden || state.busy) return;
+    try {
+      const data = await api('/room');
+      const prev = state.room;
+      state.room = data.room;
+      if (!state.room) {
+        if (state.screen !== 'lobby' && state.screen !== 'auth') showLobby();
+        return;
+      }
+      if (state.room.status === 'playing') {
+        if (state.screen !== 'game') await enterPlayingFromRoom();
+        else { renderRoomChip(); renderVoteBar(); }
+        return;
+      }
+      if (state.room.status === 'waiting') {
+        if (state.screen === 'room') renderRoomScreen();
+        else showRoom();
+        return;
+      }
+      if (state.room.status === 'rebirth_setup') {
+        if (state.screen !== 'rebirth') {
+          if (prev && prev.vote && prev.vote.status === 'open') toast('✅ 전원 찬성! 환생 준비로 넘어갑니다.', 'gold');
+          showRebirth();
+        } else if (!state.sharesDraft) renderRebirthScreen();
+      }
+    } catch (_e) { /* noop */ }
+  }
+
+  async function enterPlayingFromRoom() {
+    await refreshUser();
+    setTheme(state.user.job);
+    showGameScreen();
+  }
+
   /* ══════════════════════════════════════════════ 폴링 */
   let pollTimer = null;
   function startPolling() {
@@ -2338,6 +2882,19 @@
 
   /* ══════════════════════════════════════════════ 바인딩 */
   function bindGame() {
+    $('#createRoomBtn').onclick = createRoomNow;
+    $('#joinRoomBtn').onclick = joinRoomByCode;
+    $('#joinCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoomByCode(); });
+    $('#lobbyLogout').onclick = async () => {
+      try { await api('/logout', { method: 'POST' }); } catch (_e) { /* noop */ }
+      logoutLocal();
+      showAuth();
+    };
+    $('#startBtn').onclick = startRoomNow;
+    $('#leaveBtn').onclick = leaveRoomNow;
+    $('#copyCode').onclick = copyRoomCode;
+    $('#rbStartBtn').onclick = startNewRoundNow;
+
     $('#actionBtn').onclick = doAction;
     $('#tabbar').onclick = (e) => {
       const btn = e.target.closest('button[data-tab]');

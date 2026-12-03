@@ -791,3 +791,113 @@ body[data-job] .hud { border-color: var(--line-soft); }
 .monster-hit.counter { animation: counter .22s steps(2, end); }
 @keyframes counter { 50% { filter: brightness(1.3) sepia(.3); } }
 .dmg-float.warrior { color: #f87171; top: 0; }
+
+/* ==========================================================================
+   4인 방 · 환생
+   ========================================================================== */
+
+/* ── 로비 ── */
+.lobby-me {
+  display: flex; align-items: center; gap: 8px; justify-content: center;
+  margin: -2px 0 10px; font-size: 14px;
+}
+.lobby-job { font-size: 19px; }
+.link-btn {
+  display: block; margin: 14px auto 0; background: none; border: 0; color: var(--faint);
+  font: inherit; font-size: 12px; text-decoration: underline; cursor: pointer;
+}
+.job-grid.small { grid-template-columns: repeat(2, 1fr); }
+.job-grid.small .job-card { padding: 7px 6px; }
+.job-grid.small .job-card b { font-size: 12.5px; }
+.job-grid.small .job-card small { display: none; }
+
+/* ── 대기실 ── */
+.room-main { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.room-code-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 2px 0 8px; }
+.room-code-row b {
+  font-size: 30px; letter-spacing: 5px; color: var(--gold); text-shadow: 3px 3px 0 #000;
+  font-family: var(--ps);
+}
+.room-slots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 10px 0; }
+.room-slot {
+  border: 2px solid var(--line); background: var(--panel-lo); padding: 8px;
+  min-height: 74px; display: flex; flex-direction: column; gap: 2px;
+}
+.room-slot .slot-top { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--faint); }
+.room-slot .slot-job { font-size: 20px; line-height: 1.1; }
+.room-slot .slot-nick { font-size: 13px; color: var(--ink); }
+.room-slot.filled { background: var(--panel-hi); border-color: var(--line-soft); }
+.room-slot.me { border-color: var(--gold); }
+.room-slot .slot-host { color: var(--gold); font-size: 10px; }
+.room-slot.empty-slot .slot-nick { color: var(--faint); font-size: 12px; }
+
+/* ── 환생 준비 ── */
+.rb-hero { text-align: center; }
+.rb-pool { margin: 2px 0 10px; font-size: 16px; color: var(--dim); }
+.rb-pool b { display: block; font-size: 34px; color: var(--gold); text-shadow: 3px 3px 0 #000; font-family: var(--ps); line-height: 1.3; }
+.rb-progress { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; font-size: 11.5px; color: var(--dim); }
+.rb-progress span { background: var(--panel-lo); border: 2px solid var(--line); padding: 5px 4px; }
+.rb-progress b { color: var(--ink); display: block; font-size: 13px; }
+.rb-members { display: flex; flex-direction: column; gap: 8px; }
+.rb-row {
+  display: flex; align-items: center; gap: 8px; background: var(--panel-lo);
+  border: 2px solid var(--line); padding: 7px 8px;
+}
+.rb-row .rb-who { flex: 1; min-width: 0; }
+.rb-row .rb-who b { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rb-row .rb-who small { color: var(--faint); font-size: 11px; }
+.rb-share-ctl { display: flex; align-items: center; gap: 3px; }
+.rb-share-ctl button {
+  width: 26px; height: 26px; padding: 0; font: inherit; font-size: 15px; line-height: 1;
+  background: var(--panel-hi); color: var(--ink); border: 2px solid var(--line); cursor: pointer;
+}
+.rb-share-ctl input {
+  width: 54px; padding: 3px 4px; text-align: right; font: inherit; font-size: 13px;
+  color: var(--ink); background: var(--bg2); border: 2px solid var(--line);
+}
+.rb-share { min-width: 58px; text-align: right; font-size: 15px; color: var(--gold); }
+.rb-row select {
+  max-width: 96px; padding: 4px; font: inherit; font-size: 12px; color: var(--ink);
+  background: var(--bg2); border: 2px solid var(--line);
+}
+.rb-sum { margin: 9px 0; font-size: 12.5px; color: var(--dim); text-align: right; }
+.rb-sum b { color: var(--ink); }
+.rb-sum.ok b { color: var(--green); }
+.rb-sum.bad b { color: var(--red); }
+
+/* ── 환생 투표 배너 ── */
+.vote-bar {
+  margin: 0 12px 10px; padding: 9px 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: linear-gradient(180deg, #3a2a08, #241a05);
+  border: 3px solid var(--line); box-shadow: inset 2px 2px 0 rgba(255, 255, 255, .08);
+  font-size: 12px; color: var(--paper);
+}
+.vote-bar .vb-main { flex: 1; min-width: 120px; }
+.vote-bar .vb-main b { color: var(--gold); }
+.vote-bar button {
+  font: inherit; font-size: 12.5px; padding: 6px 9px; cursor: pointer;
+  border: 2px solid var(--line); background: var(--panel-hi); color: var(--ink);
+}
+.vote-bar button.yes { background: var(--green); color: #0b2413; }
+.vote-bar button.no { background: var(--red); color: #2b0b0b; }
+.vote-bar button:disabled { filter: grayscale(.6) brightness(.75); cursor: default; }
+.vote-bar .vb-done { color: var(--gold); font-size: 12px; }
+
+/* ── 환생 코인 카드 ── */
+.rb-card-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.rb-card-coins { font-size: 13px; color: var(--dim); }
+.rb-card-coins b { color: var(--gold); font-size: 17px; }
+.rb-buffs { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0; }
+.rb-buffs span {
+  font-size: 12px; padding: 3px 7px; background: var(--panel-lo); border: 2px solid var(--line);
+  color: var(--ink);
+}
+.rb-lvl { display: flex; align-items: center; gap: 6px; margin: 6px 0 9px; }
+.rb-lvl i { width: 14px; height: 10px; background: var(--panel-lo); border: 2px solid var(--line); display: block; }
+.rb-lvl i.on { background: var(--gold); }
+.rb-upgrade {
+  width: 100%; font: inherit; font-size: 13px; padding: 8px; cursor: pointer;
+  background: var(--gold); color: #2a1c05; border: 3px solid var(--line);
+  box-shadow: 3px 3px 0 rgba(0, 0, 0, .45);
+}
+.rb-upgrade:disabled { filter: grayscale(.7) brightness(.75); cursor: default; }

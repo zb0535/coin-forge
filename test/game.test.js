@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { D1Shim } from './d1-shim.js';
 import worker from '../src/index.js';
 import * as G from '../src/game.js';
+import * as R from '../src/rooms.js';
 import * as C from '../src/catalog.js';
 import { first, all, q, guardStmt } from '../src/db.js';
 
@@ -18,6 +19,8 @@ const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 function makeEnv(cooldownMs = 0) {
   const db = new D1Shim();
   db.db.exec(SCHEMA);
+  // 방·환생 스키마 자동 생성은 격리(SSR)당 한 번만 돌기 때문에 테스트마다 초기화한다.
+  R.resetRoomSchemaCache();
   return { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: String(cooldownMs) };
 }
 
@@ -35,6 +38,21 @@ function rng(seq = [0.5]) {
 
 const getUser = (env, id) => first(env, 'SELECT * FROM users WHERE id=?', id);
 const getTool = (env, id) => first(env, 'SELECT * FROM tools WHERE id=?', id);
+
+/** 4직업 유저 4명을 만들어 한 방에 모아 두는 도우미. */
+async function fourPlayerParty(env, prefix = '방', now = 1_700_000_000_000) {
+  const jobs = ['blacksmith', 'fisher', 'farmer', 'warrior'];
+  const users = [];
+  for (let i = 0; i < 4; i += 1) {
+    users.push(await newUser(env, `${prefix}${i}`, jobs[i], now));
+  }
+  const created = await R.createRoom(env, users[0].user, { job: jobs[0] }, now);
+  for (let i = 1; i < 4; i += 1) {
+    await R.joinRoom(env, users[i].user, { code: created.room.code, job: jobs[i] }, now + i);
+  }
+  const started = await R.startRound(env, users[0].user, now + 10);
+  return { code: created.room.code, room: started.room, users, jobs };
+}
 
 async function giveItem(env, userId, key, qty) {
   await q(env, 'INSERT INTO inventory(user_id, item_key, qty) VALUES(?,?,?) ON CONFLICT(user_id,item_key) DO UPDATE SET qty=qty+excluded.qty', userId, key, qty).run();
@@ -1366,4 +1384,551 @@ test('HTTP: 망치 +4강은 타 직업 재료가 없으면 400, 갖추면 강화
   const pumpkin = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='pumpkin'", user.id);
   assert.equal(salmon.qty, 0);
   assert.equal(pumpkin.qty, 0);
+});
+
+/* ================================================================== 4인 방 코드 */
+
+test('방 만들기 — 6자리 코드·방장·대기 상태, 코드로 4명 참가', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '방장님', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  assert.match(made.room.code, /^[A-Z0-9]{6}$/);
+  assert.equal(made.room.status, 'waiting');
+  assert.equal(made.room.is_host, true);
+  assert.equal(made.room.count, 1);
+  assert.deepEqual(made.room.members.map((m) => m.job), ['blacksmith']);
+
+  const two = await newUser(env, '낚시2', 'fisher');
+  const joined = await R.joinRoom(env, two.user, { code: made.room.code.toLowerCase() }, 1100);
+  assert.equal(joined.room.count, 2);
+  assert.deepEqual(joined.room.free_jobs, ['farmer', 'warrior']);
+  assert.equal(joined.room.is_host, false);
+
+  // 이미 방에 있으면 다른 방에 못 들어간다.
+  await assert.rejects(
+    () => R.createRoom(env, two.user, {}, 1200),
+    (e) => e.code === 'already_in_room' && e.status === 409,
+  );
+  // 없는 코드 / 잘못된 형식
+  const third = await newUser(env, '농부2', 'farmer');
+  await assert.rejects(() => R.joinRoom(env, third.user, { code: 'ZZZZZZ' }, 1200), (e) => e.code === 'no_room');
+  await assert.rejects(() => R.joinRoom(env, third.user, { code: 'ABC' }, 1200), (e) => e.code === 'bad_code');
+});
+
+test('방 정원 4명 · 4직업 중복 금지 — 5번째는 거절, 같은 직업은 다른 직업을 골라야 한다', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '방장님', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  const dup = await newUser(env, '겹친이', 'blacksmith');
+  await assert.rejects(
+    () => R.joinRoom(env, dup.user, { code: made.room.code }, 1100),
+    (e) => e.code === 'job_taken' && e.status === 409 && e.extra.available.includes('fisher'),
+  );
+  const first = await R.joinRoom(env, dup.user, { code: made.room.code, job: 'fisher' }, 1150);
+  assert.equal(first.room.count, 2);
+  // 대기실에서 직업 변경 — 빈 직업만.
+  const changed = await R.changeRoomJob(env, dup.user, 'farmer', 1180);
+  assert.deepEqual(changed.room.free_jobs, ['fisher', 'warrior']);
+  assert.equal((await getUser(env, dup.user.id)).job, 'farmer');
+  await assert.rejects(
+    () => R.changeRoomJob(env, dup.user, 'blacksmith', 1190),
+    (e) => e.code === 'job_taken',
+  );
+
+  const third = await newUser(env, '용사2', 'warrior');
+  await R.joinRoom(env, third.user, { code: made.room.code }, 1200);
+  const fourth = await newUser(env, '넷째', 'fisher');
+  await R.joinRoom(env, fourth.user, { code: made.room.code, job: 'fisher' }, 1300);
+  const fifth = await newUser(env, '다섯째', 'fisher');
+  await assert.rejects(
+    () => R.joinRoom(env, fifth.user, { code: made.room.code }, 1400),
+    (e) => e.code === 'room_full' && e.status === 409,
+  );
+});
+
+test('4명 미만은 시작 불가 — 4직업이 다 모여야 방장이 시작할 수 있다', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '방장님', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  for (const [nick, job] of [['둘째', 'fisher'], ['셋째', 'farmer']]) {
+    const u = await newUser(env, nick, job);
+    await R.joinRoom(env, u.user, { code: made.room.code }, 1100);
+  }
+  await assert.rejects(
+    () => R.startRound(env, host.user, 1200),
+    (e) => e.code === 'need_four' && e.extra.count === 3,
+  );
+  const fourth = await newUser(env, '넷째', 'warrior');
+  await R.joinRoom(env, fourth.user, { code: made.room.code }, 1300);
+  await assert.rejects(() => R.startRound(env, fourth.user, 1400), (e) => e.code === 'not_host');
+  const started = await R.startRound(env, host.user, 1500);
+  assert.equal(started.room.status, 'playing');
+  assert.equal(started.room.round, 1);
+
+  // 시작 전(waiting)에는 활동·전직이 잠긴다.
+  const before = await newUser(env, '대기자', 'blacksmith');
+  const room2 = await R.createRoom(env, before.user, {}, 2000);
+  await assert.rejects(
+    () => G.doActivity(env, before.user, 2100, rng([0]), {}),
+    (e) => e.code === 'room_waiting' && e.status === 409,
+  );
+  await q(env, 'UPDATE users SET coins=3000 WHERE id=?', before.user.id).run();
+  await assert.rejects(
+    async () => G.changeJob(env, await getUser(env, before.user.id), 'fisher', 2200),
+    (e) => e.code === 'room_job_fixed',
+  );
+  assert.equal(room2.room.status, 'waiting');
+});
+
+test('방 격리 — 장터·의뢰·랭킹이 같은 방 안에서만 보인다', async () => {
+  const env = makeEnv();
+  const a = await fourPlayerParty(env, 'A방', 1_700_000_000_000);
+  const b = await fourPlayerParty(env, 'B방', 1_700_100_000_000);
+  const [a1, a2] = a.users;
+  const [b1, b2] = b.users;
+  await giveItem(env, a1.user.id, 'carp', 5);
+  const listing = await G.marketList(env, await getUser(env, a1.user.id), { kind: 'item', item_key: 'carp', qty: 2, price: 100 }, 3000);
+  assert.equal(listing.qty, 2);
+  const aRoom = await R.roomOf(env, a1.user.id);
+  const bRoom = await R.roomOf(env, b1.user.id);
+  const aSees = await G.marketRows(env, a2.user.id, 60, aRoom.id);
+  const bSees = await G.marketRows(env, b2.user.id, 60, bRoom.id);
+  assert.ok(aSees.some((l) => l.id === listing.id));
+  assert.equal(bSees.some((l) => l.id === listing.id), false);
+  await assert.rejects(
+    async () => G.marketBuy(env, await getUser(env, b2.user.id), listing.id, 3100),
+    (e) => e.code === 'other_room' && e.status === 409,
+  );
+
+  const quest = await G.createQuest(env, await getUser(env, a1.user.id), { kind: 'item', item_key: 'carp', qty: 1, reward: 50 }, 3200);
+  const aBoard = await G.questBoard(env, await getUser(env, a2.user.id), 3200);
+  const bBoard = await G.questBoard(env, await getUser(env, b2.user.id), 3200);
+  assert.ok(aBoard.quests.some((q) => q.id === quest.id));
+  assert.equal(bBoard.quests.some((q) => q.id === quest.id), false);
+  await assert.rejects(
+    async () => G.claimQuest(env, await getUser(env, b2.user.id), quest.id, 3300),
+    (e) => e.code === 'other_room',
+  );
+
+  const aRank = await G.rankings(env, 3400, aRoom.id);
+  const names = aRank.coins.map((r) => r.nickname);
+  assert.ok(names.every((n) => n.startsWith('A방')));
+  assert.equal(names.some((n) => n.startsWith('B방')), false);
+});
+
+/* ================================================================== 환생 투표 */
+
+test('환생 투표 — 반대 한 명이면 즉시 부결, 4명 찬성이면 진행도만큼 풀을 쥐고 rebirth_setup', async () => {
+  const env = makeEnv();
+  const party = await fourPlayerParty(env, '환생', 1_700_000_000_000);
+  const [host, second] = party.users;
+  const roomId = (await R.roomOf(env, host.user.id)).id;
+
+  // 진행도: 도구 4개 × +2강 = 8단계(×2=16) · 코인 4×500=2000(/100=20)
+  //         농장 밭 3 + 해금 작물 2(5) · 활동 20회(/10=2) · 거래 3건(/3=1) · 완료 의뢰 1건(×2=2) → 46
+  await q(env, 'UPDATE tools SET level=2 WHERE owner_id IN (SELECT user_id FROM room_members WHERE room_id=?)', roomId).run();
+  const farmerId = (await R.roomOf(env, party.users[2].user.id)).id;
+  await q(env, 'INSERT INTO farm_state(user_id, plots, crops) VALUES(?,?,?)', party.users[2].user.id, 3, 'wheat,pumpkin').run();
+  for (let i = 0; i < 20; i += 1) {
+    await q(env, "INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?, 'activity', 'test', ?)", party.users[0].user.id, 1_700_000_000_500 + i).run();
+  }
+  for (let i = 0; i < 3; i += 1) {
+    await q(env,
+      'INSERT INTO trades(listing_id, kind, item_key, qty, price, buyer_id, seller_id, ts, room_id) VALUES(?,?,?,?,?,?,?,?,?)',
+      9000 + i, 'item', 'carp', 1, 10, party.users[0].user.id, second.user.id, 1_700_000_000_600 + i, roomId,
+    ).run();
+  }
+  await q(env, "INSERT INTO quests(requester_id, kind, item_key, qty, reward, status, created_at, room_id) VALUES(?, 'item', 'carp', 1, 10, 'completed', ?, ?)",
+    host.user.id, 1_700_000_000_700, roomId).run();
+  assert.ok(farmerId);
+
+  // 방장만 올릴 수 있다.
+  await assert.rejects(() => R.openRebirthVote(env, second.user, 4000), (e) => e.code === 'not_host');
+  const opened = await R.openRebirthVote(env, host.user, 4000);
+  assert.equal(opened.pool, 46);
+  assert.deepEqual(
+    { tools: opened.room.progress.tools, coins: opened.room.progress.coins, farm: opened.room.progress.farm,
+      acts: opened.room.progress.acts, trades: opened.room.progress.trades, quests: opened.room.progress.quests },
+    { tools: 8, coins: 20, farm: 5, acts: 2, trades: 1, quests: 1 },
+  );
+  assert.equal(opened.room.vote.status, 'open');
+  assert.equal(opened.room.vote.yes, 1); // 방장은 올리면서 찬성
+  assert.equal(opened.room.vote.total, 4);
+  await assert.rejects(() => R.openRebirthVote(env, host.user, 4010), (e) => e.code === 'vote_open');
+
+  // 반대 한 명 → 즉시 부결, 방은 계속 playing.
+  const rejected = await R.castRebirthVote(env, second.user, 'no', 4100);
+  assert.equal(rejected.result, 'rejected');
+  assert.equal(rejected.room.status, 'playing');
+  assert.equal(rejected.room.vote.status, 'rejected');
+  await assert.rejects(() => R.castRebirthVote(env, second.user, 'yes', 4110), (e) => e.code === 'no_vote');
+
+  // 다시 올리고 4명 전원 찬성 → rebirth_setup, 기본 배분은 균등(나머지는 방장).
+  const again = await R.openRebirthVote(env, host.user, 4200);
+  assert.equal(again.pool, 46);
+  await R.castRebirthVote(env, second.user, 'yes', 4300);
+  await R.castRebirthVote(env, party.users[2].user, 'yes', 4310);
+  const passed = await R.castRebirthVote(env, party.users[3].user, 'yes', 4320);
+  assert.equal(passed.result, 'passed');
+  assert.equal(passed.room.status, 'rebirth_setup');
+  const shares = passed.room.members.map((m) => m.share);
+  assert.deepEqual(shares, [13, 11, 11, 11]);
+  assert.equal(shares.reduce((s, n) => s + n, 0), 46);
+  assert.deepEqual(passed.room.members.map((m) => m.next_job), ['blacksmith', 'fisher', 'farmer', 'warrior']);
+  await assert.rejects(
+    async () => G.doActivity(env, await getUser(env, host.user.id), 4400, rng([0]), {}),
+    (e) => e.code === 'room_rebirth',
+  );
+});
+
+test('배분·직업 재선택 검증 → 새 회차 시작: 코인·도구·가방·농장·장터·의뢰 초기화 + 환생 코인 누적', async () => {
+  const env = makeEnv();
+  const party = await fourPlayerParty(env, '재시작', 1_700_000_000_000);
+  const [host, second, third, fourth] = party.users;
+  const roomId = (await R.roomOf(env, host.user.id)).id;
+
+  // 초기화 대상 준비: 도구 강화, 아이템, 농장, 장터 매물, 의뢰
+  await q(env, 'UPDATE tools SET level=4 WHERE owner_id=?', second.user.id).run();
+  await giveItem(env, host.user.id, 'mithril', 3);
+  await q(env, 'INSERT INTO farm_state(user_id, plots, crops) VALUES(?,?,?)', third.user.id, 4, 'wheat,pumpkin');
+  await q(env, 'INSERT INTO farm_plots(user_id, plot, crop, planted_at, ready_at) VALUES(?,0,?,?,?)', third.user.id, 'pumpkin', 1, 2).run();
+  await giveItem(env, host.user.id, 'carp', 2);
+  const listing = await G.marketList(env, await getUser(env, host.user.id), { kind: 'item', item_key: 'carp', qty: 2, price: 100 }, 2000);
+  const quest = await G.createQuest(env, await getUser(env, host.user.id), { kind: 'item', item_key: 'carp', qty: 1, reward: 50 }, 2100);
+
+  const opened = await R.openRebirthVote(env, host.user, 3000);
+  for (const u of [second, third, fourth]) await R.castRebirthVote(env, u.user, 'yes', 3100);
+  const setupRoom = (await R.roomOf(env, host.user.id));
+  assert.equal(setupRoom.status, 'rebirth_setup');
+  const pool = opened.pool;
+  const ids = [host, second, third, fourth].map((u) => u.user.id);
+
+  // 잘못된 배분/직업은 거절된다.
+  await assert.rejects(
+    () => R.setupRoom(env, host.user, { shares: { [ids[0]]: pool } }, 3200),
+    (e) => e.code === 'bad_share' || e.code === 'share_sum',
+  );
+  await assert.rejects(
+    () => R.setupRoom(env, host.user, { jobs: { [ids[0]]: 'fisher', [ids[1]]: 'fisher', [ids[2]]: 'farmer', [ids[3]]: 'warrior' } }, 3210),
+    (e) => e.code === 'job_dup',
+  );
+  await assert.rejects(() => R.setupRoom(env, second.user, { shares: {} }, 3220), (e) => e.code === 'not_host');
+
+  // 멤버가 직접 다음 직업을 고를 수 있다 — 남이 쓰던 직업을 고르면 서로 맞바꿔 중복이 생기지 않는다.
+  const myJob = await R.setupMyJob(env, second.user, 'farmer', 3230);
+  assert.equal(myJob.room.me.next_job, 'farmer');
+  assert.equal(myJob.room.members.find((m) => m.user_id === ids[2]).next_job, 'fisher');
+  assert.equal(new Set(myJob.room.members.map((m) => m.next_job)).size, 4);
+
+  // 방장이 최종 배분·직업 배정: 방장에게 몰아주고 나머지는 2씩, 직업은 한 칸씩 순환.
+  const shares = { [ids[0]]: pool - 6, [ids[1]]: 2, [ids[2]]: 2, [ids[3]]: 2 };
+  const jobs = { [ids[0]]: 'fisher', [ids[1]]: 'farmer', [ids[2]]: 'warrior', [ids[3]]: 'blacksmith' };
+  const setup = await R.setupRoom(env, host.user, { shares, jobs }, 3300);
+  assert.equal(setup.room.setup.shares_ok, true);
+  assert.equal(setup.room.setup.jobs_ok, true);
+  assert.equal(setup.room.setup.can_restart, true);
+
+  await assert.rejects(() => R.restartRound(env, second.user, 3400), (e) => e.code === 'not_host');
+  const restarted = await R.restartRound(env, host.user, 3500);
+  assert.equal(restarted.room.status, 'playing');
+  assert.equal(restarted.round, 2);
+  assert.deepEqual(restarted.room.members.map((m) => m.job), ['fisher', 'farmer', 'warrior', 'blacksmith']);
+
+  const hostRow = await getUser(env, host.user.id);
+  assert.equal(hostRow.job, 'fisher');
+  assert.equal(hostRow.coins, C.START_COINS);
+  const rb = await first(env, 'SELECT * FROM user_rebirth WHERE user_id=?', host.user.id);
+  assert.equal(rb.coins, shares[ids[0]]);
+  assert.equal((await first(env, 'SELECT * FROM user_rebirth WHERE user_id=?', second.user.id)).coins, 2);
+  assert.equal((await first(env, 'SELECT level FROM tools WHERE owner_id=?', second.user.id)).level, 0);
+  assert.equal((await all(env, "SELECT * FROM inventory WHERE user_id=? AND item_key='mithril'", host.user.id)).length, 0);
+  const bait = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='bait'", host.user.id);
+  assert.equal(bait.qty, C.STARTER_SUPPLY_QTY); // 새 직업(낚시꾼) 스타터
+  const farm = await first(env, 'SELECT * FROM farm_state WHERE user_id=?', third.user.id);
+  assert.equal(farm.plots, C.FARM_START_PLOTS);
+  assert.equal(farm.crops, 'wheat');
+  assert.equal((await all(env, 'SELECT * FROM farm_plots WHERE user_id=?', third.user.id)).length, 0);
+  assert.equal((await first(env, 'SELECT status FROM market_listings WHERE id=?', listing.id)).status, 'cancelled');
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'cancelled');
+  // 환생 코인은 회차가 바뀌어도 남는다.
+  assert.equal((await R.rebirthOf(env, await getUser(env, host.user.id))).coins, shares[ids[0]]);
+});
+
+/* ================================================================== 직업별 환생 효과 */
+
+async function setRebirth(env, userId, coins, levels = {}) {
+  await q(
+    env,
+    'INSERT INTO user_rebirth(user_id, coins, blacksmith, fisher, farmer, warrior) VALUES(?,?,?,?,?,?) ' +
+      'ON CONFLICT(user_id) DO UPDATE SET coins=excluded.coins, blacksmith=excluded.blacksmith, ' +
+      'fisher=excluded.fisher, farmer=excluded.farmer, warrior=excluded.warrior',
+    userId,
+    coins,
+    levels.blacksmith || 0,
+    levels.fisher || 0,
+    levels.farmer || 0,
+    levels.warrior || 0,
+  ).run();
+}
+
+test('환생 강화 — 직업별 레벨이 오르고, 코인이 모자라면 거절, 최대 5레벨', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '환생이', 'fisher');
+  await setRebirth(env, user.id, 1, { fisher: 0 });
+  await assert.rejects(
+    async () => R.upgradeRebirth(env, await getUser(env, user.id), 1000),
+    (e) => e.code === 'not_enough_rebirth' && e.extra.need === 2 && e.extra.have === 1,
+  );
+  await setRebirth(env, user.id, 3, { fisher: 0 });
+  const first = await R.upgradeRebirth(env, await getUser(env, user.id), 1000);
+  assert.equal(first.level, 1);
+  assert.equal(first.cost, 2);
+  assert.equal(first.rebirth.coins, 1);
+  assert.deepEqual(first.rebirth.levels, { blacksmith: 0, fisher: 1, farmer: 0, warrior: 0 });
+  assert.equal(first.rebirth.next_cost, 3);
+  await assert.rejects(
+    async () => R.upgradeRebirth(env, await getUser(env, user.id), 1100),
+    (e) => e.code === 'not_enough_rebirth',
+  );
+  await setRebirth(env, user.id, 100, { fisher: C.REBIRTH_MAX_LEVEL });
+  await assert.rejects(
+    async () => R.upgradeRebirth(env, await getUser(env, user.id), 1200),
+    (e) => e.code === 'max_level',
+  );
+});
+
+test('대장장이 환생 효과 — 성공률·강화 비용 할인이 실제 강화에 적용된다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '환생장인', 'blacksmith');
+  await setRebirth(env, user.id, 10, { blacksmith: 2 });
+  const fresh = await getUser(env, user.id);
+  const me = await G.serializeUser(env, fresh, 1000, 0);
+  assert.equal(me.bonus, 10 + 4); // 대장장이 +10%p + 환생 2Lv×2%p
+  const card = me.tools[0];
+  assert.equal(card.next.dist.success, Math.min(99, 80 + 14));
+  assert.equal(card.next.base_dist.success, 80);
+
+  await giveItem(env, user.id, 'stone', 1);
+  const before = (await getUser(env, user.id)).coins;
+  // 성공률 94%(80+14) — 0.93은 성공, 할인된 비용은 40 × (1-0.10) = 36.
+  const res = await G.enhanceTool(env, fresh, card.id, false, 2000, rng([0.93]));
+  assert.equal(res.outcome, 'success');
+  assert.equal(res.bonus, 14);
+  assert.equal(res.cost.coins, 36);
+  assert.equal((await getUser(env, user.id)).coins, before - 36);
+
+  // 제작 코인도 10% 깎인다(80 → 72).
+  await giveCraftKit(env, user.id, 'rod');
+  await q(env, 'UPDATE users SET coins=1000 WHERE id=?', user.id).run();
+  const crafted = await G.craft(env, await getUser(env, user.id), 'rod', 3000);
+  assert.equal(crafted.cost.coins, 72);
+  assert.equal((await getUser(env, user.id)).coins, 1000 - 72);
+});
+
+test('낚시꾼 환생 효과 — 희귀 확률 +5%p/L, 줄다리기 판정 +150ms/L', async () => {
+  const env = makeEnv();
+  const low = await newUser(env, '낚시0', 'fisher');
+  const high = await newUser(env, '낚시5', 'fisher');
+  await setRebirth(env, high.user.id, 0, { fisher: 5 });
+
+  const base = C.activityPreview('fisher', 0).find((o) => o.key === 'golden_carp').chance;
+  const boosted = (await G.serializeUser(env, await getUser(env, high.user.id), 1000, 0)).odds.find((o) => o.key === 'golden_carp').chance;
+  assert.ok(boosted > base * 4, `rare ${base} → ${boosted}`); // 4% → 24% (레어 전체 +25%p)
+
+  const me = await G.serializeUser(env, await getUser(env, high.user.id), 1000, 0);
+  assert.equal(me.tug_window_ms, C.TUG_WINDOW_MS + 750);
+  assert.equal(me.rebirth.buffs[0], '희귀 어종 확률 +25%p');
+
+  // 같은 난수(0.75)로 0Lv는 은빛 송어, 5Lv는 황금 잉어가 걸린다.
+  const plain = await G.doActivity(env, low.user, 1000, rng([0.75]), { hits: 1 });
+  assert.equal(plain.returns[0].key, 'salmon');
+  const lucky = await G.doActivity(env, high.user, 1000, rng([0.75]), { hits: 1 });
+  assert.equal(lucky.returns[0].key, 'golden_carp');
+  assert.equal(lucky.rebirth.level, 5);
+});
+
+test('농부 환생 효과 — 성장 시간 -10%/L, 수확 미끼 확률 +6%p/L', async () => {
+  const env = makeEnv();
+  const farmer = await newUser(env, '환생농부', 'farmer');
+  await setRebirth(env, farmer.user.id, 0, { farmer: 3 });
+  let fresh = await getUser(env, farmer.user.id);
+  const planted = await G.farmPlant(env, fresh, { plot: 0, crop: 'wheat' }, 1000);
+  assert.equal(planted.ready_at, 1000 + Math.round(C.FARM_CROPS.wheat.grow_sec * 1000 * 0.7));
+  const state = await G.farmState(env, fresh, planted.ready_at);
+  assert.equal(state.plots[0].ready, true);
+
+  // 미끼 확률 0.55 + 0.18 = 0.73 — 0.6은 환생 없으면 미끼가 없다.
+  const plain = await newUser(env, '평범농부', 'farmer');
+  const plainFresh = await getUser(env, plain.user.id);
+  await G.farmPlant(env, plainFresh, { plot: 0, crop: 'wheat' }, 1000);
+  const plainHarvest = await G.farmHarvest(env, plainFresh, { plot: 0 }, 16000, rng([0.5, 0.6, 0.9]));
+  assert.equal(plainHarvest.bait, 0);
+  fresh = await getUser(env, farmer.user.id);
+  const harvest = await G.farmHarvest(env, fresh, { plot: 0 }, planted.ready_at, rng([0.5, 0.6, 0.9]));
+  assert.equal(harvest.bait, 1);
+  assert.equal(harvest.bait_chance, 0.73);
+});
+
+test('용사 환생 효과 — 공격력·최대 HP가 오르고 배설물 드랍 확률이 붙는다', async () => {
+  const env = makeEnv();
+  const hero = await newUser(env, '환생용사', 'warrior');
+  await setRebirth(env, hero.user.id, 0, { warrior: 4 });
+  const me = await G.serializeUser(env, await getUser(env, hero.user.id), 1000, 0);
+  assert.equal(me.attack, 5 + 12);
+  assert.equal(me.max_hp, C.WARRIOR_HP_BASE + 20 * 4);
+  assert.equal(me.rebirth.buffs[2], '배설물·용의 비늘 드랍 +20%p');
+
+  // 배설물 확률 0.55 + 0.20 = 0.75 — 같은 난수(0.6)로 환생 없으면 0개, 있으면 1개.
+  const plain = await newUser(env, '평범용사', 'warrior');
+  const plainRes = await G.doActivity(env, plain.user, 1000, rng([0, 0.5, 0.9, 0.9, 0.9, 0.6, 0.9]), {
+    grade: undefined,
+  });
+  assert.equal(plainRes.returns.some((r) => r.key === 'monster_dung'), false);
+  const heroRes = await G.doActivity(env, await getUser(env, hero.user.id), 1000, rng([0, 0.5, 0.9, 0.9, 0.9, 0.6, 0.9]), {});
+  assert.equal(heroRes.returns.some((r) => r.key === 'monster_dung' && r.qty === 1), true);
+  assert.equal(heroRes.rebirth.buffs.length, 3);
+});
+
+/* ================================================================== 운영 D1 호환 */
+
+test('운영 D1 호환 — 예전 스키마에서도 방 테이블·room_id 컬럼을 스스로 만든다', async () => {
+  // schema.sql에서 방·환생 블록과 room_id 컬럼을 걷어낸 '예전 DB'를 만든다.
+  const legacy = SCHEMA.split('-- @room-schema')[0].replace(/,\n\s*room_id[^\n]*\n\)/g, '\n)');
+  assert.equal(/CREATE TABLE IF NOT EXISTS rooms/.test(legacy), false);
+  const db = new D1Shim();
+  db.db.exec(legacy);
+  R.resetRoomSchemaCache();
+  const env = { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: '0' };
+  const old = await newUser(env, '옛유저', 'fisher');
+  assert.equal((await all(env, "SELECT name FROM sqlite_master WHERE type='table' AND name='rooms'")).length, 0);
+
+  // 방을 만들면 테이블과 컬럼이 자동 생성되고, 기존 계정도 그대로 쓸 수 있다.
+  const made = await R.createRoom(env, old.user, {}, 1000);
+  assert.equal(made.room.status, 'waiting');
+  assert.equal((await all(env, "SELECT name FROM sqlite_master WHERE type='table' AND name='rooms'")).length, 1);
+  const listingCols = await all(env, "SELECT name FROM pragma_table_info('market_listings')");
+  assert.ok(listingCols.some((c) => c.name === 'room_id'));
+  const questCols = await all(env, "SELECT name FROM pragma_table_info('quests')");
+  assert.ok(questCols.some((c) => c.name === 'room_id'));
+  // 컬럼 추가는 두 번 돌아도 안전하다.
+  R.resetRoomSchemaCache();
+  await R.ensureRoomSchema(env);
+  const again = await all(env, "SELECT name FROM pragma_table_info('market_listings')");
+  assert.equal(again.filter((c) => c.name === 'room_id').length, 1);
+});
+
+/* ================================================================== HTTP 방 흐름 */
+
+test('HTTP: 방 만들기 → 코드 참가 → 시작 → 전원 찬성 → 새 회차 전체 흐름', async () => {
+  const env = makeEnv(0);
+  const jobs = ['blacksmith', 'fisher', 'farmer', 'warrior'];
+  const tokens = [];
+  const ids = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = await http(env, '/api/register', { method: 'POST', body: { nickname: `HTTP방${i}`, pin: '1234', job: jobs[i] } });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    tokens.push(body.token);
+    ids.push(body.user.id);
+  }
+  const created = await http(env, '/api/rooms', { method: 'POST', token: tokens[0], body: {} });
+  assert.equal(created.status, 201);
+  const room = (await created.json()).room;
+  assert.match(room.code, /^[A-Z0-9]{6}$/);
+
+  const early = await http(env, '/api/rooms/start', { method: 'POST', token: tokens[0] });
+  assert.equal(early.status, 409);
+  assert.equal((await early.json()).error.code, 'need_four');
+
+  for (let i = 1; i < 4; i += 1) {
+    const joined = await http(env, '/api/rooms/join', { method: 'POST', token: tokens[i], body: { code: room.code, job: jobs[i] } });
+    assert.equal(joined.status, 200);
+    assert.equal((await joined.json()).room.count, i + 1);
+  }
+  const started = await http(env, '/api/rooms/start', { method: 'POST', token: tokens[0] });
+  assert.equal(started.status, 200);
+  assert.equal((await started.json()).room.status, 'playing');
+
+  // 시작 후에는 같은 방 유저끼리 활동·장터가 보인다.
+  const action = await http(env, '/api/action', { method: 'POST', token: tokens[1], body: { hits: 3 } });
+  assert.equal(action.status, 200);
+  const searched = await http(env, '/api/room', { token: tokens[2] });
+  assert.equal((await searched.json()).room.code, room.code);
+
+  const vote = await http(env, '/api/rooms/vote', { method: 'POST', token: tokens[0] });
+  assert.equal(vote.status, 200);
+  const voteBody = await vote.json();
+  assert.ok(voteBody.pool >= C.REBIRTH_BASE_POOL);
+
+  let last = null;
+  for (let i = 1; i < 4; i += 1) {
+    const ballot = await http(env, '/api/rooms/vote/ballot', { method: 'POST', token: tokens[i], body: { choice: 'yes' } });
+    assert.equal(ballot.status, 200);
+    last = await ballot.json();
+  }
+  assert.equal(last.result, 'passed');
+  assert.equal(last.room.status, 'rebirth_setup');
+
+  const shares = Object.fromEntries(last.room.members.map((m) => [m.user_id, m.share]));
+  const nextJobs = { [ids[0]]: 'warrior', [ids[1]]: 'blacksmith', [ids[2]]: 'fisher', [ids[3]]: 'farmer' };
+  const setup = await http(env, '/api/rooms/setup', { method: 'POST', token: tokens[0], body: { shares, jobs: nextJobs } });
+  assert.equal(setup.status, 200);
+  const restart = await http(env, '/api/rooms/restart', { method: 'POST', token: tokens[0] });
+  assert.equal(restart.status, 200);
+  const restartBody = await restart.json();
+  assert.equal(restartBody.room.status, 'playing');
+  assert.equal(restartBody.round, 2);
+  assert.equal(restartBody.user.coins, C.START_COINS);
+  assert.equal(restartBody.user.job, 'warrior');
+
+  // 멤버가 아닌 사람은 방 상태를 볼 수 없고, 방이 없으면 room 은 null.
+  const outsider = await http(env, '/api/register', { method: 'POST', body: { nickname: '구경꾼', pin: '1234', job: 'fisher' } });
+  const outsiderBody = await outsider.json();
+  assert.equal((await (await http(env, '/api/room', { token: outsiderBody.token })).json()).room, null);
+  assert.equal(outsiderBody.user.room, null);
+});
+
+test('대기실 나가기 — 방장이 나가면 다음 멤버가 방장을 이어받고, 빈 방은 닫힌다', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '나가요', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  const mate = await newUser(env, '남아요', 'fisher');
+  await R.joinRoom(env, mate.user, { code: made.room.code }, 1100);
+
+  const left = await R.leaveRoom(env, host.user, 1200);
+  assert.equal(left.left, true);
+  const room = await R.roomOf(env, mate.user.id);
+  assert.equal(room.host_id, mate.user.id);
+  const payload = await R.roomPayload(env, mate.user, 1300);
+  assert.equal(payload.count, 1);
+  assert.equal(payload.is_host, true);
+
+  // 마지막 멤버가 나가면 방은 닫힌다.
+  await R.leaveRoom(env, mate.user, 1400);
+  assert.equal(await R.roomOf(env, mate.user.id), null);
+  const closed = await first(env, 'SELECT status FROM rooms WHERE code=?', made.room.code);
+  assert.equal(closed.status, 'closed');
+  // 게임 중에는 나갈 수 없다.
+  const party = await fourPlayerParty(env, '중도', 2_000_000_000_000);
+  await assert.rejects(
+    () => R.leaveRoom(env, party.users[1].user, 2_000_000_000_100),
+    (e) => e.code === 'room_started',
+  );
+});
+
+test('환생 준비 중에는 새 직업을 4직업 중복 없이 유지하고, 방장 아닌 멤버는 새 회차를 시작할 수 없다', async () => {
+  const env = makeEnv();
+  const party = await fourPlayerParty(env, '중복', 1_700_000_000_000);
+  await R.openRebirthVote(env, party.users[0].user, 2000);
+  for (let i = 1; i < 4; i += 1) await R.castRebirthVote(env, party.users[i].user, 'yes', 2100 + i);
+  const room = await R.roomOf(env, party.users[0].user.id);
+  assert.equal(room.status, 'rebirth_setup');
+  // 같은 직업을 두 번 보내면 거절되고 아무것도 바뀌지 않는다.
+  const before = await R.roomPayload(env, party.users[0].user, 2200);
+  const dup = Object.fromEntries(before.members.map((m) => [m.user_id, m.job]));
+  dup[before.members[0].user_id] = dup[before.members[2].user_id];
+  await assert.rejects(() => R.setupRoom(env, party.users[0].user, { jobs: dup }, 2210), (e) => e.code === 'job_dup');
+  const after = await R.roomPayload(env, party.users[0].user, 2220);
+  assert.deepEqual(after.members.map((m) => m.next_job), before.members.map((m) => m.next_job));
+  await assert.rejects(() => R.restartRound(env, party.users[1].user, 2300), (e) => e.code === 'not_host');
 });

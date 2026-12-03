@@ -49,6 +49,22 @@ import {
   approveQuest,
   rejectQuest,
 } from './game.js';
+import {
+  ensureRoomSchema,
+  roomOf,
+  roomPayload,
+  createRoom,
+  joinRoom,
+  changeRoomJob,
+  leaveRoom,
+  startRound,
+  openRebirthVote,
+  castRebirthVote,
+  setupRoom,
+  setupMyJob,
+  restartRound,
+  upgradeRebirth,
+} from './rooms.js';
 import { MAX_MARKET_LISTINGS } from './catalog.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
@@ -250,11 +266,13 @@ route('POST', '/api/shop/sell-all', async (req, env, now) => {
 
 route('GET', '/api/market', async (req, env, now) => {
   const user = await requireUser(req, env, now);
+  const room = await roomOf(env, user.id);
+  const roomId = room ? room.id : null;
   const [listings, mine, trades, prices] = await Promise.all([
-    marketRows(env, user.id),
+    marketRows(env, user.id, 60, roomId),
     myListings(env, user.id),
-    recentTrades(env),
-    priceStats(env, now),
+    recentTrades(env, 20, roomId),
+    priceStats(env, now, 24, roomId),
   ]);
   return json({ ok: true, listings, mine, trades, prices, max_listings: MAX_MARKET_LISTINGS });
 });
@@ -383,14 +401,101 @@ route('POST', '/api/quests/reject', async (req, env, now) => {
 
 /* --- 랭킹/접속자 --- */
 
-route('GET', '/api/rankings', async (_req, env, now) => {
-  const data = await rankings(env, now);
-  return json({ ok: true, ...data, online_users: await onlineUsers(env, now) });
+async function optionalRoomId(req, env) {
+  const token = readToken(req);
+  const user = token ? await userFromToken(env, token) : null;
+  if (!user) return null;
+  const room = await roomOf(env, user.id);
+  return room ? room.id : null;
+}
+
+route('GET', '/api/rankings', async (req, env, now) => {
+  const roomId = await optionalRoomId(req, env);
+  const data = await rankings(env, now, roomId);
+  return json({ ok: true, ...data, online_users: await onlineUsers(env, now, roomId) });
 });
 
-route('GET', '/api/online', async (_req, env, now) =>
-  json({ ok: true, online: await onlineCount(env, now), users: await onlineUsers(env, now) }),
-);
+route('GET', '/api/online', async (req, env, now) => {
+  const roomId = await optionalRoomId(req, env);
+  return json({ ok: true, online: await onlineCount(env, now, roomId), users: await onlineUsers(env, now, roomId) });
+});
+
+/* --- 4인 방 · 환생 --- */
+
+route('GET', '/api/room', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  return json({ ok: true, room: await roomPayload(env, user, now) });
+});
+
+route('POST', '/api/rooms', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const { room, user: fresh } = await createRoom(env, user, body, now);
+  return json({ ok: true, room, user: await serializeUser(env, fresh, now, cooldownMs(env)) }, 201);
+});
+
+route('POST', '/api/rooms/join', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const { room, user: fresh } = await joinRoom(env, user, body, now);
+  return json({ ok: true, room, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/rooms/job', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const { room, user: fresh } = await changeRoomJob(env, user, body.job, now);
+  return json({ ok: true, room, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/rooms/leave', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  await leaveRoom(env, user, now);
+  return json({ ok: true, room: null, user: await serializeUser(env, await userFromToken(env, readToken(req)), now, cooldownMs(env)) });
+});
+
+route('POST', '/api/rooms/start', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const { room } = await startRound(env, user, now);
+  return json({ ok: true, room });
+});
+
+route('POST', '/api/rooms/vote', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const result = await openRebirthVote(env, user, now);
+  return json({ ok: true, ...result });
+});
+
+route('POST', '/api/rooms/vote/ballot', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  const result = await castRebirthVote(env, user, body.choice, now);
+  return json({ ok: true, ...result });
+});
+
+route('POST', '/api/rooms/setup', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  return json({ ok: true, ...(await setupRoom(env, user, body, now)) });
+});
+
+route('POST', '/api/rooms/setup/job', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const body = await readBody(req);
+  return json({ ok: true, ...(await setupMyJob(env, user, body.job, now)) });
+});
+
+route('POST', '/api/rooms/restart', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const { room, user: fresh, round } = await restartRound(env, user, now);
+  return json({ ok: true, room, round, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/rebirth/upgrade', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const result = await upgradeRebirth(env, user, now);
+  return json({ ok: true, ...result, user: await serializeUser(env, result.user, now, cooldownMs(env)) });
+});
 
 /* ------------------------------------------------------------------ 엔트리 */
 
@@ -400,6 +505,12 @@ export default {
 
     if (url.pathname.startsWith('/api/')) {
       const now = Date.now();
+      // 운영 D1에 방·환생 테이블/컬럼을 스스로 만든다(격리(SSR)당 한 번).
+      try {
+        await ensureRoomSchema(env);
+      } catch (err) {
+        console.error('schema', err && err.message);
+      }
       const handler = routes.get(`${request.method} ${url.pathname}`);
       if (!handler) {
         return json({ ok: false, error: { code: 'not_found', message: '없는 경로입니다.' } }, 404);

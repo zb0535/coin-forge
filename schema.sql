@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS market_listings (
   price      INTEGER NOT NULL,
   status     TEXT    NOT NULL DEFAULT 'open', -- open | sold | cancelled
   created_at INTEGER NOT NULL,
-  closed_at  INTEGER
+  closed_at  INTEGER,
+  room_id    INTEGER                         -- 4인 방 격리(NULL = 방 밖)
 );
 CREATE INDEX IF NOT EXISTS idx_listings_open ON market_listings(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listings_seller ON market_listings(seller_id, status);
@@ -65,7 +66,8 @@ CREATE TABLE IF NOT EXISTS trades (
   price      INTEGER NOT NULL,
   buyer_id   INTEGER NOT NULL,
   seller_id  INTEGER NOT NULL,
-  ts         INTEGER NOT NULL
+  ts         INTEGER NOT NULL,
+  room_id    INTEGER
 );
 -- 같은 매물이 두 번 결제되는 것을 DB 차원에서 막는다 (원자적 구매의 마지막 잠금장치)
 CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_listing ON trades(listing_id);
@@ -101,7 +103,8 @@ CREATE TABLE IF NOT EXISTS quests (
   claimed_by   INTEGER,
   claimed_at   INTEGER,
   created_at   INTEGER NOT NULL,
-  closed_at    INTEGER
+  closed_at    INTEGER,
+  room_id      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_quests_status ON quests(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_quests_requester ON quests(requester_id, status);
@@ -140,4 +143,65 @@ CREATE TABLE IF NOT EXISTS farm_plots (
   planted_at INTEGER NOT NULL,
   ready_at   INTEGER NOT NULL,
   PRIMARY KEY (user_id, plot)
+);
+
+-- ──────────────────────────────────────────────────────────────────────────
+-- 4인 방 · 환생(프레스티지)
+-- 운영 D1에도 Worker가 첫 접근 때 CREATE TABLE IF NOT EXISTS + ALTER ADD COLUMN
+-- 으로 같은 것을 자동 생성한다(src/rooms.js). 아래 주석은 테스트가 '예전 스키마'를
+-- 잘라 내는 기준점이다.
+-- @room-schema
+
+CREATE TABLE IF NOT EXISTS rooms (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  code        TEXT    NOT NULL UNIQUE,      -- 6자리 영문+숫자
+  host_id     INTEGER NOT NULL,
+  status      TEXT    NOT NULL DEFAULT 'waiting', -- waiting | playing | rebirth_setup | closed
+  round       INTEGER NOT NULL DEFAULT 1,
+  pool        INTEGER NOT NULL DEFAULT 0,   -- 이번 회차 환생 코인 풀
+  pool_detail TEXT,                         -- 진행도 계산 내역(JSON)
+  vote_id     INTEGER,                      -- 마지막 환생 투표
+  created_at  INTEGER NOT NULL,
+  started_at  INTEGER,
+  closed_at   INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+  user_id   INTEGER PRIMARY KEY,            -- 한 유저는 한 방에만
+  room_id   INTEGER NOT NULL,
+  job       TEXT    NOT NULL,               -- 이번 회차 직업(방 안에서 4직업 각 1명)
+  next_job  TEXT,                           -- 다음 회차 직업(환생 준비에서 확정)
+  share     INTEGER NOT NULL DEFAULT 0,     -- 이번에 받을 환생 코인
+  joined_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_members_room ON room_members(room_id);
+
+CREATE TABLE IF NOT EXISTS rebirth_votes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id    INTEGER NOT NULL,
+  round      INTEGER NOT NULL,
+  host_id    INTEGER NOT NULL,
+  pool       INTEGER NOT NULL,
+  detail     TEXT,
+  status     TEXT    NOT NULL DEFAULT 'open', -- open | rejected | passed
+  created_at INTEGER NOT NULL,
+  closed_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_rebirth_votes_room ON rebirth_votes(room_id, status);
+
+CREATE TABLE IF NOT EXISTS rebirth_ballots (
+  vote_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  choice  TEXT    NOT NULL,                 -- yes | no
+  ts      INTEGER NOT NULL,
+  PRIMARY KEY (vote_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS user_rebirth (
+  user_id    INTEGER PRIMARY KEY,
+  coins      INTEGER NOT NULL DEFAULT 0,    -- 누적 환생 코인(회차 초기화 대상 아님)
+  blacksmith INTEGER NOT NULL DEFAULT 0,    -- 직업별 환생 강화 레벨(0~5)
+  fisher     INTEGER NOT NULL DEFAULT 0,
+  farmer     INTEGER NOT NULL DEFAULT 0,
+  warrior    INTEGER NOT NULL DEFAULT 0
 );

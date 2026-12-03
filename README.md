@@ -52,6 +52,36 @@
 전용 스테이지·미니게임 패널이 바뀐다. 용사는 HP 100(+검 등급×10)으로 시작하고, 3타마다 몬스터가 반격하며
 HP가 0이 되면 **기절**(5초)한다. 기절 중에는 몬스터가 초당 8%씩 회복되고, 포션을 마시면 즉시 일어난다.
 
+### 4인 방 · 환생 (프레스티지)
+
+로그인하면 **4인 방**에 들어가야 게임을 시작한다. 방 하나에 4명, 4직업(🔨🎣🌾⚔️)이 하나씩이다.
+
+```
+로비  방 만들기(6자리 코드) 또는 코드로 참가 → 대기실(빈 직업으로 변경)
+     ↓ 방장이 [게임 시작!]   (4명·4직업이 다 모여야 버튼 활성)
+playing  같은 방끼리만 장터·의뢰·랭킹·접속자가 격리
+     ↓ 방장이 [환생 투표 올리기] → 배너에서 4명 찬성/반대
+rebirth_setup  방장이 환생 코인 배분 + 다음 회차 직업 배정 (멤버끼리 맞바꾸기 가능)
+     ↓ [새 회차 시작!]  코인 500 · 도구 +0 · 가방 · 농장 · 방 안 장터/의뢰 초기화
+playing (ROUND 2 …)
+```
+
+- **환생 투표**: 1명이라도 반대하면 즉시 부결되어 계속 진행한다. 4명 전원 찬성이면 `rebirth_setup`.
+  방장이 투표를 올릴 때 그 순간의 방 진행도로 **환생 코인 풀**을 계산한다.
+- **진행도 = 도구 강화 단계 합×2 + 방 코인 합/100 + 농장(밭+해금 작물) + 활동 10회당 1
+  + 거래 3건당 1 + 완료 의뢰×2** (최소 4코인).
+- **배분**: 기본은 균등(나머지는 방장). 방장이 ± 버튼/입력으로 조정하고 합계가 풀과 같아야 시작된다.
+- **환생 코인은 회차 초기화 대상이 아니다.** 직업별로 따로 투자해 영구 버프를 산다(최대 5Lv).
+
+| 직업 | 환생 코인 영구 효과 (레벨당) |
+| --- | --- |
+| 🔨 대장장이 | 강화 성공률 **+2%p** · 강화·제작 코인 **-5%** |
+| 🎣 낚시꾼 | 희귀 어종 확률 **+5%p** · 줄다리기 판정 시간 **+150ms** |
+| 🌾 농부 | 작물 성장 시간 **-10%** · 수확 미끼 확률 **+6%p** |
+| ⚔️ 용사 | 공격력 **+3** · 최대 HP **+20** · 배설물/용의 비늘 드랍 **+5%p** |
+
+강화 비용은 Lv1부터 2·3·4·5·6 환생 코인. 장비 탭의 **환생 카드**에서 현재 버프 수치와 [환생 코인 강화] 버튼을 본다.
+
 ### 의뢰 흐름
 
 ```
@@ -154,8 +184,11 @@ coin-forge/
 ├── src/
 │   ├── index.js           # Worker 엔트리 · 라우터 (/api/*)
 │   ├── game.js            # 게임 서비스 로직 (모든 쓰기는 batch + 가드, 농장 자동 생성)
+│   ├── rooms.js           # 4인 방 · 환생 투표 · 배분/재시작 · 직업별 환생 효과
+│   ├── schema.js          # 운영 D1 자동 마이그레이션 DDL (방·환생·농장)
+│   ├── errors.js          # 공용 GameError
 │   ├── db.js              # D1 헬퍼, tx_guard, PIN 해시
-│   └── catalog.js         # 직업/아이템/강화/드랍/농장/몬스터 데이터
+│   └── catalog.js         # 직업/아이템/강화/드랍/농장/몬스터/환생 데이터
 ├── public/
 │   ├── index.html         # 모바일 퍼스트 화면
 │   ├── style.css          # 픽셀 도트 UI + 직업별 테마/미니게임 스타일
@@ -163,7 +196,7 @@ coin-forge/
 │   └── favicon.svg
 ├── test/
 │   ├── d1-shim.js         # node:sqlite 기반 D1 호환 어댑터
-│   └── game.test.js       # 63개 테스트
+│   └── game.test.js       # 78개 테스트 (방·환생 포함)
 └── scripts/dev-server.js  # wrangler 없이 돌리는 로컬 서버
 ```
 
@@ -205,9 +238,28 @@ CHECK 위반 → **배치 전체 롤백**이 되게 했다.
 | POST | `/api/quests/deliver` | 납품 신청 (아이템 에스크로) |
 | POST | `/api/quests/approve` · `reject` | 의뢰자 승인/거절 |
 | POST | `/api/quests/cancel` | 의뢰 취소·환불 |
-| GET | `/api/rankings` · `/api/online` | 코인/강화 랭킹, 접속자 |
+| GET | `/api/rankings` · `/api/online` | 코인/강화 랭킹, 접속자 (방 안에서만) |
+| GET | `/api/room` | 내 방 상태(멤버·투표·배분·진행도) |
+| POST | `/api/rooms` | 방 만들기 — 6자리 코드, 생성자가 방장 |
+| POST | `/api/rooms/join` | 코드로 참가 — `{code, job?}` (직업이 차 있으면 `available` 반환) |
+| POST | `/api/rooms/job` | 대기실에서 내 직업 변경 |
+| POST | `/api/rooms/leave` | 대기실에서 나가기 (방장이 나가면 위임) |
+| POST | `/api/rooms/start` | 방장이 게임 시작 (4명·4직업 필요) |
+| POST | `/api/rooms/vote` | 방장이 환생 투표 올리기 (진행도로 코인 풀 계산) |
+| POST | `/api/rooms/vote/ballot` | `{choice:'yes'|'no'}` — 반대 시 즉시 부결 |
+| POST | `/api/rooms/setup` | 방장이 `{shares, jobs}` 배분·직업 배정 |
+| POST | `/api/rooms/setup/job` | 멤버가 다음 직업 직접 선택(맞바꾸기) |
+| POST | `/api/rooms/restart` | 새 회차 시작 — 4명 초기화 + 환생 코인 지급 |
+| POST | `/api/rebirth/upgrade` | 현재 직업의 환생 코인 영구 강화 |
 
 모든 인증 요청은 `Authorization: Bearer <token>`.
+
+방 밖(방에 들어가지 않은 계정)은 예전처럼 솔로로 활동할 수 있다. 다만 화면은 로비를 먼저 띄워
+방 만들기/참가를 안내하고, 방 안에서는 상태가 `playing`일 때만 활동·거래·의뢰가 열린다.
+운영 D1에는 `rooms`·`room_members`·`rebirth_votes`·`rebirth_ballots`·`user_rebirth` 테이블과
+`market_listings/quests/trades.room_id` 컬럼이 없지만, Worker가 첫 접근 때
+`CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` 확인 후 `ALTER TABLE ADD COLUMN`으로 스스로 만든다
+(`src/rooms.js` · `src/schema.js`, 수동 SQL 불필요).
 
 ---
 

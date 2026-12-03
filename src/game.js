@@ -59,6 +59,7 @@ import {
   QUEST_NOTE_MAX,
   GROUP_JOB,
   GROUPS,
+  TUG_WINDOW_MS,
 } from './catalog.js';
 import {
   q,
@@ -74,17 +75,46 @@ import {
   makePinRecord,
   verifyPin,
 } from './db.js';
+import { GameError } from './errors.js';
+import { FARM_DDL } from './schema.js';
+import {
+  ensureRoomSchema,
+  roomOf,
+  roomBadgeOf,
+  roomStatusOf,
+  assertPlaying,
+  rebirthOf,
+  roomProgress,
+} from './rooms.js';
+
+export { GameError };
 
 export const ONLINE_WINDOW_MS = 120_000;
 
-export class GameError extends Error {
-  constructor(code, message, status = 400, extra = {}) {
-    super(message);
-    this.name = 'GameError';
-    this.code = code;
-    this.status = status;
-    this.extra = extra;
-  }
+/** 방 상태를 화면에 그대로 넘긴다(방 밖이면 null). */
+function roomBadgeShape(row, viewerId) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    code: row.code,
+    status: row.status,
+    round: row.round,
+    pool: row.pool,
+    is_host: row.host_id === viewerId,
+    host_id: row.host_id,
+    count: row.member_count,
+    vote: row.vote_id
+      ? {
+          id: row.vote_id,
+          status: row.vote_status,
+          pool: row.vote_pool,
+          yes: row.vote_yes,
+          no: row.vote_no,
+          total: row.member_count,
+          my_choice: row.my_vote || null,
+        }
+      : null,
+  };
 }
 
 export function cooldownMs(env) {
@@ -205,16 +235,36 @@ export async function touch(env, user, now) {
   }
 }
 
-export async function onlineCount(env, now) {
-  const row = await first(env, 'SELECT COUNT(*) AS n FROM users WHERE last_active >= ?', now - ONLINE_WINDOW_MS);
+/** 접속자는 같은 방 안에서만 센다(방 밖 유저는 방 밖끼리). */
+function onlineScope(roomId, alias = '') {
+  const prefix = alias ? `${alias}.` : '';
+  if (roomId == null) {
+    return { sql: `${prefix}id NOT IN (SELECT user_id FROM room_members)`, params: [] };
+  }
+  return { sql: `${prefix}id IN (SELECT user_id FROM room_members WHERE room_id = ?)`, params: [roomId] };
+}
+
+export async function onlineCount(env, now, roomId = null) {
+  await ensureRoomSchema(env);
+  const scope = onlineScope(roomId);
+  const row = await first(
+    env,
+    `SELECT COUNT(*) AS n FROM users WHERE last_active >= ? AND ${scope.sql}`,
+    now - ONLINE_WINDOW_MS,
+    ...scope.params,
+  );
   return row ? row.n : 0;
 }
 
-export async function onlineUsers(env, now) {
+export async function onlineUsers(env, now, roomId = null) {
+  await ensureRoomSchema(env);
+  const scope = onlineScope(roomId);
   const rows = await all(
     env,
-    'SELECT nickname, job, coins, last_active FROM users WHERE last_active >= ? ORDER BY last_active DESC LIMIT 30',
+    `SELECT nickname, job, coins, last_active FROM users WHERE last_active >= ? AND ${scope.sql} ` +
+      'ORDER BY last_active DESC LIMIT 30',
     now - ONLINE_WINDOW_MS,
+    ...scope.params,
   );
   return rows.map((r) => ({
     nickname: r.nickname,
@@ -228,7 +278,7 @@ export async function onlineUsers(env, now) {
 
 /* ------------------------------------------------------------------ 직렬화 */
 
-function toolPayload(row, job, invMap) {
+function toolPayload(row, job, invMap, smithBonus = enhanceBonus('blacksmith')) {
   const level = row.level;
   const data = {
     id: row.id,
@@ -246,8 +296,8 @@ function toolPayload(row, job, invMap) {
       coins: cost.coins,
       stones: cost.stones,
       extra: cost.extra.map((m) => ({ ...m, have: (invMap && invMap.get(m.key)) || 0 })),
-      // 강화는 대장장이만 하므로, 화면에 보이는 확률도 대장장이 기준(+10%p)이다.
-      dist: enhanceDistribution(level, enhanceBonus('blacksmith')),
+      // 강화는 대장장이만 하므로, 화면에 보이는 확률도 대장장이 기준(+10%p + 환생 보너스)이다.
+      dist: enhanceDistribution(level, smithBonus),
       base_dist: enhanceDistribution(level, 0),
     };
   }
@@ -255,6 +305,7 @@ function toolPayload(row, job, invMap) {
 }
 
 export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
+  await ensureRoomSchema(env);
   // 순환 자원이 아예 없는 기존 계정(이번 업데이트 전 가입)에게는 한 번만 스타터 키트를 준다.
   // 다 써서 0이 된 경우는 행이 남아 있으므로 다시 지급되지 않는다.
   const starterKey = ACTIVITY_SUPPLY[user.job];
@@ -262,10 +313,16 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
     const row = await first(env, 'SELECT qty FROM inventory WHERE user_id=? AND item_key=?', user.id, starterKey);
     if (!row) await addItemStmt(env, user.id, starterKey, STARTER_SUPPLY_QTY).run();
   }
-  const [toolRows, invRows, online] = await Promise.all([
+  const room = await roomOf(env, user.id);
+  const roomId = room ? room.id : null;
+  const rebirth = await rebirthOf(env, user);
+  const effect = rebirth.effects;
+  const smithBonus = enhanceBonus(user.job) + effect.enhance_bonus;
+  const [toolRows, invRows, online, badge] = await Promise.all([
     all(env, 'SELECT * FROM tools WHERE owner_id=? AND listed=0 ORDER BY level DESC, id', user.id),
     all(env, 'SELECT item_key, qty FROM inventory WHERE user_id=? AND qty>0 ORDER BY item_key', user.id),
-    onlineCount(env, now),
+    onlineCount(env, now, roomId),
+    roomBadgeOf(env, user.id),
   ]);
   const job = JOBS[user.job];
   const invMap = new Map(invRows.map((r) => [r.item_key, r.qty]));
@@ -300,14 +357,28 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
     job_icon: job.icon,
     action: job.action,
     coins: user.coins,
-    tools: toolRows.map((t) => toolPayload(t, user.job, invMap)),
+    tools: toolRows.map((t) => toolPayload(t, user.job, invMap, smithBonus)),
     equipped_level: level,
     inventory,
     supply,
-    odds: activityPreview(user.job, level),
+    odds: activityPreview(user.job, level, { rare_bonus: effect.rare_bonus }),
     cooldown: Math.round((cdMs / 1000) * 100) / 100,
     cooldown_remaining: Math.max(0, Math.round((cdMs - (now - (user.last_action || 0))) / 10) / 100),
-    bonus: enhanceBonus(user.job),
+    bonus: smithBonus,
+    attack: 5 + level * 3 + effect.attack_bonus,
+    max_hp: WARRIOR_HP_BASE + level * WARRIOR_HP_PER_LEVEL + effect.hp_bonus,
+    tug_window_ms: TUG_WINDOW_MS + effect.tug_extra_ms,
+    rebirth: {
+      coins: rebirth.coins,
+      job: user.job,
+      level: rebirth.level,
+      max_level: rebirth.max_level,
+      next_cost: rebirth.next_cost,
+      effects: effect,
+      buffs: rebirth.buffs,
+      levels: rebirth.levels,
+    },
+    room: roomBadgeShape(badge, user.id),
     online,
     created_at: user.created_at,
   };
@@ -323,8 +394,16 @@ export async function doActivity(env, user, now, rng, input = {}) {
       remaining: Math.round(remaining / 10) / 100,
     });
   }
+  await assertPlaying(env, user);
   const tools = await all(env, 'SELECT * FROM tools WHERE owner_id=? AND listed=0', user.id);
   const level = equippedLevel(tools, user.job);
+  const rebirth = await rebirthOf(env, user);
+  const effect = rebirth.effects;
+  const opts = {
+    rare_bonus: effect.rare_bonus,
+    bait_bonus: effect.bait_bonus,
+    drop_bonus: effect.drop_bonus,
+  };
 
   // 직업별 순환 자원(미끼·비료·포션) 1개를 쓰고 활동한다.
   const supplyKey = ACTIVITY_SUPPLY[user.job] || null;
@@ -353,13 +432,13 @@ export async function doActivity(env, user, now, rng, input = {}) {
     if (hits === 0) {
       result = { items: {}, coins: 0, monster: null, missed: true };
     } else {
-      result = rollActivity('fisher', fishingLevel(level, hits), rng);
+      result = rollActivity('fisher', fishingLevel(level, hits), rng, opts);
       if (hits >= FISHING_ROUNDS) {
         for (const key of Object.keys(result.items)) result.items[key] += 1;
       }
     }
   } else {
-    result = rollActivity(user.job, level, rng);
+    result = rollActivity(user.job, level, rng, opts);
   }
 
   const checks = [{ sql: '(SELECT last_action FROM users WHERE id=?) <= ?', params: [user.id, now - cd] }];
@@ -410,6 +489,7 @@ export async function doActivity(env, user, now, rng, input = {}) {
     grade,
     hits,
     missed: !!result.missed,
+    rebirth: { level: rebirth.level, buffs: rebirth.buffs },
     supply: supplyKey
       ? {
           key: supplyKey,
@@ -432,13 +512,20 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
       403,
     );
   }
+  await assertPlaying(env, user);
   const tool = await first(env, 'SELECT * FROM tools WHERE id=? AND owner_id=?', toolId, user.id);
   if (!tool || tool.listed) throw new GameError('no_tool', '강화할 도구를 찾을 수 없습니다.', 404);
   const level = tool.level;
   if (level >= MAX_TOOL_LEVEL) throw new GameError('max_level', '이미 +10강입니다.');
 
-  const cost = enhanceStep(tool.tool_type, level);
-  const bonus = enhanceBonus(user.job);
+  const step = enhanceStep(tool.tool_type, level);
+  const rebirth = await rebirthOf(env, user);
+  const effect = rebirth.effects;
+  const cost = {
+    ...step,
+    coins: Math.max(1, Math.round(step.coins * (1 - effect.cost_discount))),
+  };
+  const bonus = enhanceBonus(user.job) + effect.enhance_bonus;
   if (user.coins < cost.coins) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${cost.coins})`);
   if ((await itemQty(env, user.id, 'stone')) < cost.stones) {
     throw new GameError('not_enough_stones', `강화석이 부족합니다. (필요 ${cost.stones})`);
@@ -518,6 +605,7 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
     cost: { coins: cost.coins, stones: cost.stones, extra: Object.fromEntries(cost.extra.map((m) => [m.key, m.qty])) },
     charm_used: charmUsed,
     bonus,
+    rebirth: { level: rebirth.level, buffs: rebirth.buffs },
   };
 }
 
@@ -528,7 +616,10 @@ export async function craft(env, user, toolType, now) {
   if (!TOOLS[toolType]) throw new GameError('bad_tool', '알 수 없는 도구입니다.');
   const recipe = CRAFT_RECIPES[toolType];
   if (!recipe) throw new GameError('bad_tool', '제작법이 없는 도구입니다.');
-  if (user.coins < CRAFT_COST_COINS) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${CRAFT_COST_COINS})`);
+  await assertPlaying(env, user);
+  const rebirth = await rebirthOf(env, user);
+  const craftCoins = Math.max(1, Math.round(CRAFT_COST_COINS * (1 - rebirth.effects.cost_discount)));
+  if (user.coins < craftCoins) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${craftCoins})`);
   for (const [key, qty] of Object.entries(recipe)) {
     const have = await itemQty(env, user.id, key);
     if (have < qty) {
@@ -542,12 +633,12 @@ export async function craft(env, user, toolType, now) {
       );
     }
   }
-  const checks = [{ sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, CRAFT_COST_COINS] }];
+  const checks = [{ sql: '(SELECT coins FROM users WHERE id=?) >= ?', params: [user.id, craftCoins] }];
   for (const [key, qty] of Object.entries(recipe)) {
     checks.push({ sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= ?', params: [user.id, key, qty] });
   }
   const statements = guards(env, checks);
-  statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', CRAFT_COST_COINS, user.id));
+  statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', craftCoins, user.id));
   for (const [key, qty] of Object.entries(recipe)) statements.push(addItemStmt(env, user.id, key, -qty));
   statements.push(
     q(env, 'INSERT INTO tools(owner_id, tool_type, level, listed, created_at) VALUES(?,?,0,0,?) RETURNING id', user.id, toolType, now),
@@ -562,7 +653,7 @@ export async function craft(env, user, toolType, now) {
     level: 0,
     name: TOOLS[toolType].name,
     icon: TOOLS[toolType].icon,
-    cost: { coins: CRAFT_COST_COINS, ...recipe },
+    cost: { coins: craftCoins, ...recipe },
   };
 }
 
@@ -571,6 +662,7 @@ export async function craftPotion(env, user, now) {
   if (user.job !== 'farmer') {
     throw new GameError('not_farmer', '포션 양조는 농부만 할 수 있습니다.', 403);
   }
+  await assertPlaying(env, user);
   for (const [key, qty] of Object.entries(POTION_RECIPE)) {
     const have = await itemQty(env, user.id, key);
     if (have < qty) {
@@ -611,6 +703,7 @@ export async function drinkPotion(env, user, now) {
   if (user.job !== 'warrior') {
     throw new GameError('not_warrior', '체력 포션은 용사만 마실 수 있습니다.', 403);
   }
+  await assertPlaying(env, user);
   const have = await itemQty(env, user.id, 'potion');
   if (have < 1) {
     throw new GameError('not_enough_materials', ACTIVITY_SUPPLY_HINT.potion, 400, {
@@ -639,18 +732,11 @@ export async function drinkPotion(env, user, now) {
  * 운영 중인 D1에는 farm 테이블이 없으므로, 처음 농장 API를 건드릴 때
  * CREATE TABLE IF NOT EXISTS를 자동으로 실행한다(수동 마이그레이션 불필요).
  */
-const FARM_SCHEMA = [
-  'CREATE TABLE IF NOT EXISTS farm_state (' +
-    'user_id INTEGER PRIMARY KEY, plots INTEGER NOT NULL, crops TEXT NOT NULL)',
-  'CREATE TABLE IF NOT EXISTS farm_plots (' +
-    'user_id INTEGER NOT NULL, plot INTEGER NOT NULL, crop TEXT NOT NULL, ' +
-    'planted_at INTEGER NOT NULL, ready_at INTEGER NOT NULL, PRIMARY KEY(user_id, plot))',
-];
 const farmReady = new WeakSet();
 
 export async function ensureFarmTables(env) {
   if (farmReady.has(env.DB)) return;
-  for (const sql of FARM_SCHEMA) await run(env, sql);
+  for (const sql of FARM_DDL) await run(env, sql);
   farmReady.add(env.DB);
 }
 
@@ -714,6 +800,8 @@ export async function farmState(env, user, now) {
 
 export async function farmPlant(env, user, { plot, crop }, now) {
   if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  await assertPlaying(env, user);
+  const rebirth = await rebirthOf(env, user);
   const state = await farmStateRow(env, user);
   const plotIndex = Number(plot);
   if (!Number.isInteger(plotIndex) || plotIndex < 0 || plotIndex >= state.plots) {
@@ -736,7 +824,9 @@ export async function farmPlant(env, user, { plot, crop }, now) {
       job: 'warrior',
     });
   }
-  const readyAt = now + meta.grow_sec * 1000;
+  // 환생 레벨만큼 성장 시간이 줄어든다(최대 50%까지).
+  const growMs = Math.round(meta.grow_sec * 1000 * (1 - Math.min(0.5, rebirth.effects.grow_speedup)));
+  const readyAt = now + growMs;
   const statements = guards(env, [
     { sql: "(SELECT job FROM users WHERE id=?) = 'farmer'", params: [user.id] },
     { sql: 'NOT EXISTS(SELECT 1 FROM farm_plots WHERE user_id=? AND plot=?)', params: [user.id, plotIndex] },
@@ -770,12 +860,15 @@ export async function farmPlant(env, user, { plot, crop }, now) {
     name: meta.name,
     icon: meta.icon,
     ready_at: readyAt,
-    grow_sec: meta.grow_sec,
+    grow_sec: Math.round(growMs / 100) / 10,
   };
 }
 
 export async function farmHarvest(env, user, { plot } = {}, now, rng = defaultRng) {
   if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  await assertPlaying(env, user);
+  const rebirth = await rebirthOf(env, user);
+  const baitChance = Math.min(0.95, FARM_BAIT_CHANCE + rebirth.effects.bait_bonus);
   await farmStateRow(env, user);
   const rows = await all(env, 'SELECT * FROM farm_plots WHERE user_id=? AND ready_at<=? ORDER BY plot', user.id, now);
   let targets = rows;
@@ -793,7 +886,7 @@ export async function farmHarvest(env, user, { plot } = {}, now, rng = defaultRn
     const [lo, hi] = meta.qty;
     const qty = lo + Math.floor(rng.random() * (hi - lo + 1));
     const entry = { plot: row.plot, crop: row.crop, name: meta.name, icon: meta.icon, qty, bait: 0 };
-    if (rng.random() < FARM_BAIT_CHANCE) {
+    if (rng.random() < baitChance) {
       entry.bait = 1 + (rng.random() < 0.35 ? 1 : 0);
     }
     harvested.push(entry);
@@ -817,11 +910,13 @@ export async function farmHarvest(env, user, { plot } = {}, now, rng = defaultRn
   return {
     harvested,
     bait: harvested.reduce((s, h) => s + h.bait, 0),
+    bait_chance: Math.round(baitChance * 100) / 100,
   };
 }
 
 export async function farmExpand(env, user, now) {
   if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  await assertPlaying(env, user);
   const state = await farmStateRow(env, user);
   if (state.plots >= FARM_MAX_PLOTS) throw new GameError('max_plots', `밭은 최대 ${FARM_MAX_PLOTS}칸입니다.`);
   const next = state.plots + 1;
@@ -844,6 +939,7 @@ export async function farmExpand(env, user, now) {
 
 export async function farmUnlock(env, user, cropKey, now) {
   if (user.job !== 'farmer') throw new GameError('not_farmer', '밭은 농부만 가꿀 수 있습니다.', 403);
+  await assertPlaying(env, user);
   const meta = FARM_CROPS[String(cropKey || '')];
   if (!meta) throw new GameError('bad_crop', '없는 작물입니다.');
   const state = await farmStateRow(env, user);
@@ -885,6 +981,13 @@ export function monsterTable(level) {
 export async function changeJob(env, user, job, now) {
   if (!JOBS[job]) throw new GameError('bad_job', '존재하지 않는 직업입니다.');
   if (job === user.job) throw new GameError('same_job', '이미 그 직업입니다.');
+  if (await roomStatusOf(env, user.id)) {
+    throw new GameError(
+      'room_job_fixed',
+      '방에서는 직업이 회차에 고정됩니다. 환생 준비 화면에서 다음 직업을 고르세요.',
+      409,
+    );
+  }
   if (user.coins < JOB_CHANGE_COST) {
     throw new GameError('not_enough_coins', `전직에는 ${JOB_CHANGE_COST} 코인이 필요합니다.`);
   }
@@ -913,6 +1016,7 @@ export async function shopBuy(env, user, sku, qtyArg, now) {
   }
   const qty = Number.isInteger(Number(qtyArg)) ? Number(qtyArg) : 1;
   if (qty < 1 || qty > 99) throw new GameError('bad_qty', '수량은 1~99개입니다.');
+  await assertPlaying(env, user);
 
   if (String(sku).startsWith('tool_')) {
     const toolType = String(sku).slice(5);
@@ -950,6 +1054,7 @@ export async function shopBuy(env, user, sku, qtyArg, now) {
 }
 
 export async function shopSell(env, user, itemKey, qtyArg, now) {
+  await assertPlaying(env, user);
   const meta = ITEMS[itemKey];
   if (!meta || !meta.sell) throw new GameError('not_sellable', '상점에서 사 주지 않는 아이템입니다.');
   const qty = Number.isInteger(Number(qtyArg)) ? Number(qtyArg) : 1;
@@ -971,6 +1076,7 @@ export async function shopSell(env, user, itemKey, qtyArg, now) {
 }
 
 export async function shopSellAll(env, user, groups, now) {
+  await assertPlaying(env, user);
   const allowed = new Set(Array.isArray(groups) && groups.length ? groups : ['fish', 'crop']);
   // 미끼는 낚시꾼에게 넘길 순환 재료라 '전부 팔기'에서 제외한다.
   const keep = new Set(['bait']);
@@ -1037,6 +1143,9 @@ export async function openListingCount(env, userId) {
 }
 
 export async function marketList(env, user, { kind, item_key: itemKey, tool_id: toolId, qty: qtyArg, price: priceArg }, now) {
+  await assertPlaying(env, user);
+  const room = await roomOf(env, user.id);
+  const roomId = room ? room.id : null;
   const price = validatePrice(priceArg);
   if (kind !== 'item' && kind !== 'tool') throw new GameError('bad_kind', '매물 종류가 올바르지 않습니다.');
   if ((await openListingCount(env, user.id)) >= MAX_MARKET_LISTINGS) {
@@ -1057,13 +1166,14 @@ export async function marketList(env, user, { kind, item_key: itemKey, tool_id: 
     statements.push(
       q(
         env,
-        "INSERT INTO market_listings(seller_id, kind, item_key, qty, price, status, created_at) VALUES(?,?,?,?,?,'open',?) RETURNING id",
+        "INSERT INTO market_listings(seller_id, kind, item_key, qty, price, status, created_at, room_id) VALUES(?,?,?,?,?,'open',?,?) RETURNING id",
         user.id,
         'item',
         itemKey,
         qty,
         price,
         now,
+        roomId,
       ),
     );
     const res = await batch(env, statements);
@@ -1081,11 +1191,12 @@ export async function marketList(env, user, { kind, item_key: itemKey, tool_id: 
   statements.push(
     q(
       env,
-      "INSERT INTO market_listings(seller_id, kind, tool_id, qty, price, status, created_at) VALUES(?, 'tool', ?, 1, ?, 'open', ?) RETURNING id",
+      "INSERT INTO market_listings(seller_id, kind, tool_id, qty, price, status, created_at, room_id) VALUES(?, 'tool', ?, 1, ?, 'open', ?, ?) RETURNING id",
       user.id,
       toolId,
       price,
       now,
+      roomId,
     ),
   );
   const res = await batch(env, statements);
@@ -1098,8 +1209,27 @@ export async function listingById(env, id) {
   return row ? listingPayload(row) : null;
 }
 
-export async function marketRows(env, viewerId, limit = 60) {
-  const rows = await all(env, `${LISTING_SELECT} WHERE l.status='open' ORDER BY l.created_at DESC LIMIT ?`, limit);
+async function assertSameRoom(env, user, rowRoomId) {
+  const room = await roomOf(env, user.id);
+  if ((rowRoomId ?? null) !== (room ? room.id : null)) {
+    throw new GameError('other_room', '다른 방의 의뢰입니다.', 409);
+  }
+}
+
+function roomClause(alias, roomId) {
+  return roomId == null
+    ? { sql: `${alias}.room_id IS NULL`, params: [] }
+    : { sql: `${alias}.room_id = ?`, params: [roomId] };
+}
+
+export async function marketRows(env, viewerId, limit = 60, roomId = null) {
+  const scope = roomClause('l', roomId);
+  const rows = await all(
+    env,
+    `${LISTING_SELECT} WHERE l.status='open' AND ${scope.sql} ORDER BY l.created_at DESC LIMIT ?`,
+    ...scope.params,
+    limit,
+  );
   return rows.map((row) => ({ ...listingPayload(row), mine: viewerId != null && row.seller_id === viewerId }));
 }
 
@@ -1109,10 +1239,15 @@ export async function myListings(env, userId) {
 }
 
 export async function marketBuy(env, user, listingId, now) {
+  await assertPlaying(env, user);
   const row = await first(env, `${LISTING_SELECT} WHERE l.id=?`, listingId);
   if (!row) throw new GameError('no_listing', '매물을 찾을 수 없습니다.', 404);
   if (row.status !== 'open') throw new GameError('closed', '이미 판매되었거나 취소된 매물입니다.', 409);
   if (row.seller_id === user.id) throw new GameError('own_listing', '내 매물은 살 수 없습니다.');
+  const room = await roomOf(env, user.id);
+  if ((row.room_id ?? null) !== (room ? room.id : null)) {
+    throw new GameError('other_room', '다른 방의 매물입니다.', 409);
+  }
   const price = row.price;
   if (user.coins < price) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${price})`);
   if (row.kind === 'tool') {
@@ -1152,7 +1287,7 @@ export async function marketBuy(env, user, listingId, now) {
   statements.push(
     q(
       env,
-      'INSERT INTO trades(listing_id, kind, item_key, tool_type, level, qty, price, buyer_id, seller_id, ts) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO trades(listing_id, kind, item_key, tool_type, level, qty, price, buyer_id, seller_id, ts, room_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
       listingId,
       row.kind,
       row.item_key,
@@ -1163,6 +1298,7 @@ export async function marketBuy(env, user, listingId, now) {
       user.id,
       row.seller_id,
       now,
+      row.room_id ?? null,
     ),
   );
 
@@ -1192,6 +1328,7 @@ export async function marketBuy(env, user, listingId, now) {
 }
 
 export async function marketCancel(env, user, listingId, now) {
+  await assertPlaying(env, user);
   const row = await first(env, 'SELECT * FROM market_listings WHERE id=?', listingId);
   if (!row || row.seller_id !== user.id) throw new GameError('no_listing', '내 매물을 찾을 수 없습니다.', 404);
   if (row.status !== 'open') throw new GameError('closed', '이미 종료된 매물입니다.', 409);
@@ -1210,8 +1347,14 @@ export async function marketCancel(env, user, listingId, now) {
   return { listing_id: listingId };
 }
 
-export async function recentTrades(env, limit = 20) {
-  const rows = await all(env, 'SELECT * FROM trades ORDER BY ts DESC LIMIT ?', limit);
+export async function recentTrades(env, limit = 20, roomId = null) {
+  const scope = roomClause('trades', roomId);
+  const rows = await all(
+    env,
+    `SELECT * FROM trades WHERE ${scope.sql} ORDER BY ts DESC LIMIT ?`,
+    ...scope.params,
+    limit,
+  );
   return rows.map((row) => {
     const isTool = row.kind === 'tool';
     return {
@@ -1230,8 +1373,14 @@ export async function recentTrades(env, limit = 20) {
 }
 
 /** 최근 24시간 거래 시세. 아이템은 개당, 도구는 개체 가격. */
-export async function priceStats(env, now, hours = 24) {
-  const rows = await all(env, 'SELECT * FROM trades WHERE ts>=? ORDER BY ts ASC', now - hours * 3600 * 1000);
+export async function priceStats(env, now, hours = 24, roomId = null) {
+  const scope = roomClause('trades', roomId);
+  const rows = await all(
+    env,
+    `SELECT * FROM trades WHERE ts>=? AND ${scope.sql} ORDER BY ts ASC`,
+    now - hours * 3600 * 1000,
+    ...scope.params,
+  );
   const agg = new Map();
   for (const row of rows) {
     const isTool = row.kind === 'tool';
@@ -1264,16 +1413,23 @@ export async function priceStats(env, now, hours = 24) {
 
 /* ------------------------------------------------------------------ 랭킹 */
 
-export async function rankings(env, now) {
+export async function rankings(env, now, roomId = null) {
+  await ensureRoomSchema(env);
+  const scope = onlineScope(roomId, 'u');
   const [coinRows, enhanceRows, online] = await Promise.all([
-    all(env, 'SELECT nickname, job, coins FROM users ORDER BY coins DESC, id ASC LIMIT 20'),
+    all(
+      env,
+      `SELECT u.nickname, u.job, u.coins FROM users u WHERE ${scope.sql} ORDER BY u.coins DESC, u.id ASC LIMIT 20`,
+      ...scope.params,
+    ),
     all(
       env,
       'SELECT u.nickname, u.job, SUM(t.level) AS score, COUNT(t.id) AS tools ' +
-        'FROM users u JOIN tools t ON t.owner_id = u.id AND t.listed = 0 ' +
+        `FROM users u JOIN tools t ON t.owner_id = u.id AND t.listed = 0 WHERE ${scope.sql} ` +
         'GROUP BY u.id ORDER BY score DESC, u.coins DESC LIMIT 20',
+      ...scope.params,
     ),
-    onlineCount(env, now),
+    onlineCount(env, now, roomId),
   ]);
   const shape = (r, i, value) => ({
     rank: i + 1,
@@ -1548,6 +1704,9 @@ export async function createQuest(env, user, data, now) {
   }
   const targetJob = JOBS[data.target_job] ? data.target_job : null;
   const note = String(data.note || '').trim().slice(0, QUEST_NOTE_MAX) || null;
+  await assertPlaying(env, user);
+  const room = await roomOf(env, user.id);
+  const roomId = room ? room.id : null;
 
   if (user.coins < reward) throw new GameError('not_enough_coins', `보상 ${reward} 코인을 걸 수 없습니다.`);
   const open = await first(
@@ -1570,8 +1729,8 @@ export async function createQuest(env, user, data, now) {
   statements.push(
     q(
       env,
-      'INSERT INTO quests(requester_id, kind, item_key, tool_type, min_level, qty, reward, target_job, note, status, created_at) ' +
-        "VALUES(?,?,?,?,?,?,?,?,?,'open',?) RETURNING id",
+      'INSERT INTO quests(requester_id, kind, item_key, tool_type, min_level, qty, reward, target_job, note, status, created_at, room_id) ' +
+        "VALUES(?,?,?,?,?,?,?,?,?,'open',?,?) RETURNING id",
       user.id,
       kind,
       itemKey,
@@ -1582,6 +1741,7 @@ export async function createQuest(env, user, data, now) {
       targetJob,
       note,
       now,
+      roomId,
     ),
   );
   statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'quest_create', kind, now));
@@ -1607,6 +1767,8 @@ async function loadViewerContext(env, viewer) {
 }
 
 export async function questBoard(env, viewer, now) {
+  const room = viewer ? await roomOf(env, viewer.id) : null;
+  const scope = roomClause('q', room ? room.id : null);
   // 10분 넘게 잡고 있는 '수락 중'은 자동으로 풀어 준다.
   await run(
     env,
@@ -1616,8 +1778,9 @@ export async function questBoard(env, viewer, now) {
   const [rows, postedRows, claimedRows, ctx] = await Promise.all([
     all(
       env,
-      `${QUEST_JOIN} WHERE q.status IN ('open','claimed','pending_approval') ` +
+      `${QUEST_JOIN} WHERE q.status IN ('open','claimed','pending_approval') AND ${scope.sql} ` +
         "ORDER BY CASE q.status WHEN 'open' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END, q.created_at DESC LIMIT 60",
+      ...scope.params,
     ),
     viewer ? all(env, `${QUEST_JOIN} WHERE q.requester_id=? ORDER BY q.created_at DESC LIMIT 20`, viewer.id) : [],
     viewer ? all(env, `${QUEST_JOIN} WHERE (q.claimed_by=? OR d.worker_id=?) AND q.status IN ('claimed','pending_approval') ORDER BY q.created_at DESC LIMIT 20`, viewer.id, viewer.id) : [],
@@ -1638,8 +1801,10 @@ export async function questBoard(env, viewer, now) {
 }
 
 export async function claimQuest(env, user, questId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, 'SELECT * FROM quests WHERE id=?', questId);
   if (!quest) throw new GameError('no_quest', '의뢰를 찾을 수 없습니다.', 404);
+  await assertSameRoom(env, user, quest.room_id);
   if (quest.requester_id === user.id) throw new GameError('own_quest', '내 의뢰는 내가 수락할 수 없습니다.');
   if (quest.status !== 'open') throw new GameError('closed', '이미 누군가 수락했거나 끝난 의뢰입니다.', 409);
   const statements = guards(env, [
@@ -1656,6 +1821,7 @@ export async function claimQuest(env, user, questId, now) {
 }
 
 export async function releaseQuest(env, user, questId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, 'SELECT * FROM quests WHERE id=?', questId);
   if (!quest) throw new GameError('no_quest', '의뢰를 찾을 수 없습니다.', 404);
   if (quest.claimed_by !== user.id || quest.status !== 'claimed') {
@@ -1674,6 +1840,7 @@ export async function releaseQuest(env, user, questId, now) {
 }
 
 export async function cancelQuest(env, user, questId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, 'SELECT * FROM quests WHERE id=?', questId);
   if (!quest || quest.requester_id !== user.id) throw new GameError('no_quest', '내 의뢰를 찾을 수 없습니다.', 404);
   if (quest.status === 'pending_approval') {
@@ -1703,8 +1870,10 @@ export async function cancelQuest(env, user, questId, now) {
 
 /** 납품 '신청' — 아이템/도구를 에스크로로 옮기고 의뢰자를 기다린다. */
 export async function deliverQuest(env, user, questId, toolId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, `${QUEST_JOIN} WHERE q.id=?`, questId);
   if (!quest) throw new GameError('no_quest', '의뢰를 찾을 수 없습니다.', 404);
+  await assertSameRoom(env, user, quest.room_id);
   if (quest.requester_id === user.id) throw new GameError('own_quest', '내 의뢰에는 납품할 수 없습니다.');
   if (quest.status === 'pending_approval') {
     throw new GameError('pending', '이미 납품 신청이 들어와 의뢰자의 승인을 기다리는 중입니다.', 409);
@@ -1811,6 +1980,7 @@ export async function deliverQuest(env, user, questId, toolId, now) {
 
 /** 의뢰자 승인 — 보류된 아이템을 받고, 예치된 의뢰금을 수행자에게 지급. */
 export async function approveQuest(env, user, questId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, `${QUEST_JOIN} WHERE q.id=?`, questId);
   if (!quest || quest.requester_id !== user.id) throw new GameError('no_quest', '내 의뢰를 찾을 수 없습니다.', 404);
   if (quest.status !== 'pending_approval') throw new GameError('not_pending', '승인을 기다리는 납품이 없습니다.', 409);
@@ -1853,6 +2023,7 @@ export async function approveQuest(env, user, questId, now) {
 
 /** 의뢰자 거절 — 보류된 아이템을 신청자에게 그대로 돌려주고 의뢰는 다시 열린다. */
 export async function rejectQuest(env, user, questId, now) {
+  await assertPlaying(env, user);
   const quest = await first(env, `${QUEST_JOIN} WHERE q.id=?`, questId);
   if (!quest || quest.requester_id !== user.id) throw new GameError('no_quest', '내 의뢰를 찾을 수 없습니다.', 404);
   if (quest.status !== 'pending_approval') throw new GameError('not_pending', '승인을 기다리는 납품이 없습니다.', 409);
