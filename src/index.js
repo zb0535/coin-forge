@@ -148,7 +148,8 @@ route('GET', '/api/me', async (req, env, now) => {
 
 route('POST', '/api/action', async (req, env, now) => {
   const user = await requireUser(req, env, now);
-  const result = await doActivity(env, user, now);
+  const body = await readBody(req);
+  const result = await doActivity(env, user, now, undefined, body);
   const fresh = await userFromToken(env, readToken(req));
   result.user = await serializeUser(env, fresh, now, cooldownMs(env));
   return json({ ok: true, ...result });

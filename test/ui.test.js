@@ -19,12 +19,14 @@ const HTML = readFileSync(new URL('../public/index.html', import.meta.url), 'utf
 const APP = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
 const TOKEN_KEY = 'coinforge.token';
 
-function makeEnv() {
+function makeEnv(cooldownMs = 0) {
   const db = new D1Shim();
   db.db.exec(SCHEMA);
   R.resetRoomSchemaCache();
-  return { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: '0' };
+  return { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: String(cooldownMs) };
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function waitFor(check, label = '조건', timeout = 4000) {
   const started = Date.now();
@@ -58,6 +60,17 @@ function makeFetch(env, token) {
       payload = { ok: true, room };
     } else if (path === '/api/rooms/vote' && method === 'POST') {
       payload = { ok: true, ...(await R.openRebirthVote(env, user, Date.now())) };
+    } else if (path === '/api/action' && method === 'POST') {
+      const now = Date.now();
+      try {
+        const result = await G.doActivity(env, user, now, undefined, body);
+        const fresh = await first(env, 'SELECT * FROM users WHERE id = ?', user.id);
+        result.user = await G.serializeUser(env, fresh, Date.now(), 0);
+        payload = { ok: true, ...result };
+      } catch (e) {
+        status = e.status || 500;
+        payload = { ok: false, error: { code: e.code || 'error', message: e.message, ...(e.extra || {}) } };
+      }
     } else if (path === '/api/rankings') {
       const room = await R.roomOf(env, user.id);
       payload = { ok: true, ...(await G.rankings(env, Date.now(), room ? room.id : null)), online_users: await G.onlineUsers(env, Date.now(), room ? room.id : null) };
@@ -70,7 +83,7 @@ function makeFetch(env, token) {
 }
 
 /** index.html + app.js 를 jsdom에 올리고 첫 화면이 그려질 때까지 기다린다. */
-async function openApp(env, token) {
+async function openApp(env, token, readySel = '#screen-room') {
   const dom = new JSDOM(HTML, { url: 'https://coin-forge.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   const { window } = dom;
   window.scrollTo = () => {};
@@ -79,7 +92,7 @@ async function openApp(env, token) {
   window.fetch = makeFetch(env, token);
   window.eval(APP);
   window.document.dispatchEvent(new window.Event('DOMContentLoaded'));
-  await waitFor(() => !window.document.querySelector('#screen-room').classList.contains('hidden'), '대기실 화면');
+  await waitFor(() => !window.document.querySelector(readySel).classList.contains('hidden'), readySel);
   return { dom, window, $: (sel) => window.document.querySelector(sel), $$: (sel) => Array.from(window.document.querySelectorAll(sel)) };
 }
 
@@ -172,4 +185,42 @@ test('대기실 — HTTP 경로도 같은 응답을 준다(POST /api/rooms/fill-
   assert.equal(body.ok, true);
   assert.equal(body.filled, 3);
   assert.equal(body.room.members.filter((m) => m.is_bot).length, 3);
+});
+
+test('대장장이 타이밍 게이지 — 채굴을 누르면 그 자리에 멈추고, 쿨타임이 끝나면 다시 움직인다', async () => {
+  const env = makeEnv(400); // 쿨타임 0.4초 — 멈춘 상태를 관찰할 수 있게
+  const host = await newUser(env, 'UI장인', 'blacksmith');
+  await R.createRoom(env, host.user, {}, 1000);
+  await R.fillBots(env, host.user, 1100);
+  await R.startRound(env, host.user, 1200);
+
+  const app = await openApp(env, host.token, '#screen-game');
+  const needle = app.$('#gaugeNeedle');
+  assert.ok(needle, '타이밍 게이지 바늘이 그려져야 한다');
+
+  // 1) 시간이 흐르면 바늘이 움직인다 — left가 아니라 transform만 바뀐다(리플로우 없음).
+  const first = needle.style.transform;
+  await sleep(150);
+  const second = needle.style.transform;
+  assert.match(second, /^translate3d\(/, 'transform 기반으로 움직여야 한다');
+  assert.notEqual(second, first, '바늘이 움직여야 한다');
+  assert.equal(needle.style.left, '', 'left를 직접 바꾸지 않는다');
+
+  // 2) 채굴 버튼을 누르면 그 위치에서 즉시 멈춘다.
+  const clickedAt = Date.now();
+  app.$('#actionBtn').click();
+  const frozen = needle.style.transform;
+  await sleep(160);
+  assert.equal(needle.style.transform, frozen, '쿨타임 동안 바늘이 찍은 자리에 고정된다');
+
+  // 3) 응답이 오면 등급과 안내가 표시된다.
+  await waitFor(() => app.$('#gradeFlash').textContent.trim().length > 0, '등급 표시');
+  assert.match(app.$('#gradeFlash').textContent, /PERFECT!|GOOD!|MISS/);
+  assert.equal(app.$('#gradeFlash').querySelector('span') !== null, true, '안내 문구도 함께 보여 준다');
+
+  // 4) 쿨타임이 지나 다시 채굴할 수 있게 되면 바늘이 다시 움직인다.
+  await waitFor(() => needle.style.transform !== frozen, '바늘 재시작', 3000);
+  assert.ok(Date.now() - clickedAt >= 300, '쿨타임을 기다린 뒤에 재시작한다');
+
+  app.dom.window.close();
 });

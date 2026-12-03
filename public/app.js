@@ -234,6 +234,7 @@
     clicker: null,
     fishing: false,
     busy: false,
+    gaugeLocked: false,
     screen: 'auth',
     room: null,
     joinJob: null,
@@ -397,6 +398,8 @@
     state.actJob = null;
     state.farm = null;
     state.clicker = null;
+    state.gaugeLocked = false;
+    stopGauge();
     state.room = user.room || null;
     setTheme(user.job);
     $('#screen-auth').classList.add('hidden');
@@ -530,6 +533,8 @@
     const u = state.user;
     if (!u) return;
     state.actJob = u.job;
+    // 다른 직업으로 바뀌면 게이지 잠금은 의미가 없다.
+    if (u.job !== 'blacksmith') state.gaugeLocked = false;
     const job = state.config.jobs[u.job];
     const tool = myTool();
     const level = tool ? tool.level : 0;
@@ -693,20 +698,41 @@
   }
 
   /* ────────────── 🔨 대장장이: 타이밍 게이지 ────────────── */
+  // 바늘은 게이지 폭의 0~100%를 초당 100%(편도 1초) 속도로 왕복한다.
+  // 프레임 수가 아니라 흐른 시간으로 위치를 계산하므로 60Hz·120Hz 기기에서 속도가 같고,
+  // 위치는 transform만 바꿔 레이아웃 재계산 없이 합성 단계에서 움직인다.
+  const GAUGE_SPEED = 100; // %/초
+  const GAUGE_MAX_DT = 0.05; // 탭 복귀 등으로 프레임 간격이 벌어져도 튀지 않게 제한
   let gaugeRAF = null;
   let gaugePos = 50;
   let gaugeDir = 1;
+  let gaugeLastTs = 0;
+
+  function paintGauge() {
+    const needle = $('#gaugeNeedle');
+    if (!needle) return;
+    needle.style.transform = `translate3d(${gaugePos.toFixed(2)}%, 0, 0)`;
+  }
 
   function startGauge() {
     stopGauge();
-    const tick = () => {
-      if (state.actJob !== 'blacksmith' || state.tab !== 'act') return;
-      const needle = $('#gaugeNeedle');
-      if (!needle) return;
-      gaugePos += gaugeDir * 1.7;
-      if (gaugePos >= 100) { gaugePos = 100; gaugeDir = -1; }
-      if (gaugePos <= 0) { gaugePos = 0; gaugeDir = 1; }
-      needle.style.left = gaugePos + '%';
+    if (state.actJob !== 'blacksmith' || state.tab !== 'act') return;
+    if (!$('#gaugeNeedle')) return;
+    paintGauge();
+    if (state.gaugeLocked) return; // 잠금 중에는 찍은 자리에 그대로 둔다
+    gaugeLastTs = 0;
+    const tick = (ts) => {
+      gaugeRAF = null;
+      if (state.actJob !== 'blacksmith' || state.tab !== 'act' || state.gaugeLocked) return;
+      if (!gaugeLastTs) gaugeLastTs = ts;
+      const dt = Math.min(GAUGE_MAX_DT, Math.max(0, (ts - gaugeLastTs) / 1000));
+      gaugeLastTs = ts;
+      gaugePos += gaugeDir * GAUGE_SPEED * dt;
+      if (gaugePos >= 100) { gaugePos = 200 - gaugePos; gaugeDir = -1; }
+      else if (gaugePos <= 0) { gaugePos = -gaugePos; gaugeDir = 1; }
+      if (gaugePos < 0) gaugePos = 0;
+      if (gaugePos > 100) gaugePos = 100;
+      paintGauge();
       gaugeRAF = requestAnimationFrame(tick);
     };
     gaugeRAF = requestAnimationFrame(tick);
@@ -715,6 +741,32 @@
   function stopGauge() {
     if (gaugeRAF) cancelAnimationFrame(gaugeRAF);
     gaugeRAF = null;
+    gaugeLastTs = 0;
+  }
+
+  /** 채굴 버튼을 누른 순간 — 바늘을 찍은 위치에 그대로 고정한다. */
+  function lockGauge() {
+    stopGauge();
+    state.gaugeLocked = true;
+    paintGauge();
+  }
+
+  /** 쿨타임이 끝나 다시 채굴할 수 있을 때 — 잠금을 풀고 바늘을 다시 움직인다. */
+  function releaseGauge() {
+    if (!state.gaugeLocked) return;
+    state.gaugeLocked = false;
+    const flash = $('#gradeFlash');
+    if (flash) { flash.className = 'grade-flash'; flash.innerHTML = ''; }
+    startGauge();
+  }
+
+  /** 잠금을 풀 때가 됐는지 확인 — 쿨타임 틱과 액션 응답 뒤에 호출된다. */
+  function syncGaugeLock() {
+    if (!state.gaugeLocked) return;
+    if (!state.user || state.user.job !== 'blacksmith') return;
+    if (state.busy) return; // API 응답 대기 중
+    if (Date.now() < state.cooldownUntil) return; // 아직 쿨타임
+    releaseGauge();
   }
 
   function gaugeGrade() {
@@ -722,6 +774,17 @@
     if (d <= 6) return 'perfect';
     if (d <= 26) return 'good';
     return 'miss';
+  }
+
+  const GRADE_FLASH = {
+    perfect: { tag: 'PERFECT!', hint: '가운데 명중 — 최고 등급 광맥' },
+    good: { tag: 'GOOD!', hint: '좋은 타격 — 쓸만한 광석' },
+    miss: { tag: 'MISS…', hint: '바늘이 빗나갔다 — 철 조각만' },
+  };
+
+  function gradeFlashHtml(grade) {
+    const g = GRADE_FLASH[grade];
+    return g ? `<b>${g.tag}</b><span>${g.hint}</span>` : '';
   }
 
   /* ────────────── 🎣 낚시꾼: 줄다리기 ────────────── */
@@ -1314,7 +1377,10 @@
     if (state.user.job === 'fisher') { startFishing(); return; }
     if (state.user.job === 'farmer' || state.user.job === 'warrior') return;
     const payload = {};
-    if (state.user.job === 'blacksmith') payload.grade = gaugeGrade();
+    if (state.user.job === 'blacksmith') {
+      payload.grade = gaugeGrade();
+      lockGauge(); // 찍은 위치에서 즉시 멈춘다
+    }
     runAction(payload);
   }
 
@@ -1337,6 +1403,8 @@
       state.busy = false;
       if (btn) btn.classList.remove('busy');
       updateCooldownUI();
+      // 쿨타임이 없는 오류(네트워크·재료 부족)로 끝났다면 바로 다시 채굴할 수 있게 한다.
+      syncGaugeLock();
     }
   }
 
@@ -1367,7 +1435,7 @@
     const flash = $('#gradeFlash');
     if (flash && data.grade) {
       flash.className = `grade-flash ${data.grade}`;
-      flash.textContent = data.grade.toUpperCase();
+      flash.innerHTML = gradeFlashHtml(data.grade);
     }
     if (data.grade === 'perfect') toast('PERFECT! 미스릴까지 캤습니다', 'gold');
     if (data.grade === 'miss') toast('MISS… 철 1개만 건졌습니다', 'bad');
@@ -1413,7 +1481,7 @@
 
   function startCooldownTicker() {
     if (cdTimer) clearInterval(cdTimer);
-    cdTimer = setInterval(updateCooldownUI, 100);
+    cdTimer = setInterval(() => { updateCooldownUI(); syncGaugeLock(); }, 100);
   }
 
   /* ══════════════════════════════════════════════ 강화 */

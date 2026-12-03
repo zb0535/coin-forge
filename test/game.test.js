@@ -1052,6 +1052,25 @@ test('HTTP: 가입 → 활동 → 강화 → 장터 전체 흐름', async () => 
   assert.equal(mj.max_listings, 8);
 });
 
+test('HTTP: /api/action 은 타이밍 게이지 등급(grade)을 그대로 반영한다', async () => {
+  const env = makeEnv(0);
+  const reg = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP광부', pin: '1234', job: 'blacksmith' } });
+  assert.equal(reg.status, 201);
+  const { token } = await reg.json();
+
+  const perfect = await http(env, '/api/action', { method: 'POST', token, body: { grade: 'perfect' } });
+  assert.equal(perfect.status, 200);
+  assert.equal((await perfect.json()).grade, 'perfect');
+
+  const miss = await http(env, '/api/action', { method: 'POST', token, body: { grade: 'miss' } });
+  assert.equal(miss.status, 200);
+  assert.equal((await miss.json()).grade, 'miss');
+
+  // 모르는 값은 기본값 good으로 떨어진다.
+  const bogus = await http(env, '/api/action', { method: 'POST', token, body: { grade: 'nope' } });
+  assert.equal((await bogus.json()).grade, 'good');
+});
+
 test('HTTP: 인증 없이 접근하면 401 JSON', async () => {
   const env = makeEnv();
   for (const [path, method] of [['/api/me', 'GET'], ['/api/action', 'POST'], ['/api/market', 'GET']]) {
