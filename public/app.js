@@ -144,6 +144,14 @@
         '..bbbbbbbb..', '............', '............', '............',
       ],
     },
+    scale: {
+      w: 12, h: 12, p: { S: '#4ade80', s: '#15803d', w: '#dcfce7' },
+      rows: [
+        '............', '.....SS.....', '....SSSS....', '...SSSSSS...',
+        '..SSSSSSSS..', '..SSwwSSSS..', '..SSwwSSSS..', '...SSSSSS...',
+        '....SSSS....', '.....ss.....', '............', '............',
+      ],
+    },
   };
 
   function pixelSvg(name, size = 24) {
@@ -166,7 +174,7 @@
 
   const TOOL_ICON = { hammer: 'hammer', rod: 'rod', hoe: 'hoe', sword: 'sword' };
   const ICON_FOR_ITEM = {
-    stone: 'gem', iron: 'ingot', mithril: 'gem', charm: 'potion',
+    stone: 'gem', iron: 'ingot', mithril: 'gem', charm: 'potion', dragon_scale: 'scale',
     carp: 'fish', salmon: 'fish', golden_carp: 'fish', deep_tuna: 'fish', treasure_box: 'chest',
     wheat: 'apple', pumpkin: 'apple', golden_apple: 'apple', mandrake: 'apple',
   };
@@ -573,6 +581,12 @@
       $$('.charm-toggle input', wrap).forEach((input) => {
         input.onchange = () => input.closest('.charm-toggle').classList.toggle('on', input.checked);
       });
+      $$('[data-ask]', wrap).forEach((btn) => {
+        btn.onclick = () => openQuestForm({ item_key: btn.dataset.ask, qty: Number(btn.dataset.askQty) || 1 });
+      });
+      $$('[data-gomarket]', wrap).forEach((btn) => {
+        btn.onclick = () => jumpToMarket(btn.dataset.gomarket);
+      });
     }
 
     const craftCard = $('#craftCard');
@@ -589,25 +603,63 @@
     renderOddsTable();
   }
 
+  /** 강화 1회에 필요한 재료 — 강화석 + (망치면) 다른 직업의 자원 */
+  function enhanceReqs(t, u) {
+    const invQty = (key) => {
+      const row = u.inventory.find((i) => i.key === key);
+      return row ? row.qty : 0;
+    };
+    return [
+      { key: 'stone', name: '강화석', group: 'material', job: 'blacksmith', job_name: '대장장이', need: t.next.stones, have: invQty('stone') },
+      ...(t.next.extra || []).map((m) => ({ ...m, need: m.qty, have: m.have != null ? m.have : invQty(m.key) })),
+    ];
+  }
+
+  function matList(reqs) {
+    const rows = reqs.map((m) => {
+      const short = m.have < m.need;
+      const ico = m.key === 'stone' ? pixelSvg('gem', 16) : itemIcon({ key: m.key, icon: m.icon });
+      return `<div class="mat${short ? ' short' : ''}">
+        <span class="m-ico">${ico}</span>
+        <span class="m-name">${esc(m.name)}${m.job_name ? `<small>${esc(m.job_name)}</small>` : ''}</span>
+        <span class="m-qty"><b>${fmt(m.have)}</b> / ${m.need}</span>
+      </div>`;
+    }).join('');
+    return `<div class="enh-mats"><div class="m-cap">보유 / 필요</div>${rows}</div>`;
+  }
+
   function toolCard(t, u) {
     let enh = '';
     if (t.next) {
       const d = t.next.dist;
-      const stones = (u.inventory.find((i) => i.key === 'stone') || { qty: 0 }).qty;
       const charms = (u.inventory.find((i) => i.key === 'charm') || { qty: 0 }).qty;
-      const short = u.coins < t.next.coins ? '코인 부족' : stones < t.next.stones ? '강화석 부족' : '';
+      const reqs = enhanceReqs(t, u);
+      const missing = reqs.filter((m) => m.have < m.need);
+      const short = u.coins < t.next.coins ? '코인 부족' : missing.length ? `${missing[0].name} 부족` : '';
+      const jobs = [...new Set(missing.map((m) => m.job_name).filter(Boolean))];
+      const need = missing.length
+        ? `<div class="enh-short">
+             <span>${missing.map((m) => `${esc(m.name)} ${m.need - m.have}개`).join(' · ')} 더 필요${jobs.length ? ` · ${jobs.map(esc).join('·')}에게` : ''}</span>
+             <div class="short-actions">
+               <button class="mini-btn" type="button" data-ask="${missing[0].key}" data-ask-qty="${missing[0].need - missing[0].have}">의뢰 올리기</button>
+               <button class="mini-btn" type="button" data-gomarket="${missing[0].group || 'all'}">장터</button>
+             </div>
+           </div>`
+        : '';
       enh = `
         <div class="enh">
           <div class="enh-top">
             <span>다음 <b style="color:var(--gold)">+${t.next.target}</b></span>
-            <span class="enh-cost"><span>${fmt(t.next.coins)}🪙</span><span>${t.next.stones}💎</span></span>
+            <span class="enh-cost${u.coins < t.next.coins ? ' short' : ''}"><span>${fmt(t.next.coins)}🪙</span></span>
           </div>
+          ${matList(reqs)}
           <div class="probs">
             ${probRow('success', '성공', d.success)}
             ${probRow('maintain', '유지', d.maintain)}
             ${probRow('down', '하락', d.down)}
             ${probRow('destroy', '파괴', d.destroy)}
           </div>
+          ${need}
           <div class="enh-actions">
             <label class="charm-toggle ${charms ? '' : 'off'}">
               <input type="checkbox" data-charm="${t.id}" ${charms ? '' : 'disabled'} />부적 ${charms}
@@ -645,13 +697,17 @@
     const rows = Object.keys(steps).map((lvl) => {
       const s = steps[lvl];
       const d = state.user.bonus ? s.blacksmith : s.base;
+      const extra = (s.extra || []).length
+        ? s.extra.map((m) => `<span title="${esc(m.name)}">${m.icon}${m.qty}</span>`).join(' ')
+        : '<span class="muted">—</span>';
       return `<tr>
         <td>+${lvl}</td><td>${fmt(s.coins)}</td><td>${s.stones}</td>
         <td class="c-s">${d.success}%</td><td class="c-m">${d.maintain}%</td>
         <td class="c-h">${d.down}%</td><td class="c-d">${d.destroy}%</td>
+        <td class="c-x">${extra}</td>
       </tr>`;
     }).join('');
-    $('#oddsTable').innerHTML = `<thead><tr><th>단계</th><th>코인</th><th>돌</th><th>성공</th><th>유지</th><th>하락</th><th>파괴</th></tr></thead><tbody>${rows}</tbody>`;
+    $('#oddsTable').innerHTML = `<thead><tr><th>단계</th><th>코인</th><th>돌</th><th>성공</th><th>유지</th><th>하락</th><th>파괴</th><th>망치 재료</th></tr></thead><tbody>${rows}</tbody>`;
   }
 
   async function craftTool(toolType) {
@@ -727,6 +783,24 @@
     if (sub === 'sell') renderSellForm();
     if (sub === 'mine') renderMine();
     if (sub === 'buy') renderListings();
+  }
+
+  /** 강화 재료가 모자랄 때 장터 '사기'로 바로 보낸다. */
+  function jumpToMarket(filter) {
+    state.marketFilter = filter || 'all';
+    state.marketTab = 'buy';
+    state.marketSub = 'buy';
+    state.tab = 'market';
+    $$('.tabpanel').forEach((p) => p.classList.add('hidden'));
+    $('#tab-market').classList.remove('hidden');
+    $$('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'market'));
+    $$('#marketSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mtab === 'buy'));
+    ['quests', 'buy', 'shop'].forEach((k) => $('#market-' + k).classList.toggle('hidden', k !== 'buy'));
+    $$('#marketSub button').forEach((b) => b.classList.toggle('active', b.dataset.sub === 'buy'));
+    ['buy', 'sell', 'mine'].forEach((k) => $('#sub-' + k).classList.toggle('hidden', k !== 'buy'));
+    $$('#marketFilters button').forEach((b) => b.classList.toggle('active', b.dataset.filter === state.marketFilter));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    loadMarket();
   }
 
   /* ══════════════════════════════════════════════ 의뢰 게시판 */
@@ -895,9 +969,15 @@
   }
 
   /* ── 의뢰 올리기 폼 ── */
-  function openQuestForm() {
+  function openQuestForm(preset) {
     const u = state.user;
-    const inv = u.inventory.filter((i) => i.qty > 0);
+    const opt = preset && preset.item_key ? preset : null;
+    const owned = u.inventory.filter((i) => i.qty > 0 && i.key !== 'charm');
+    const ownedKeys = new Set(owned.map((i) => i.key));
+    const rest = Object.entries(state.config.items)
+      .filter(([k]) => !ownedKeys.has(k) && k !== 'charm')
+      .map(([k, m]) => ({ key: k, name: m.name, qty: 0 }));
+    const itemOptions = [...owned.map((i) => ({ key: i.key, name: i.name, qty: i.qty })), ...rest];
     const tools = u.tools.filter((t) => !t.listed);
     const jobs = state.config.jobs;
     $('#modalBody').innerHTML = `
@@ -912,8 +992,8 @@
         </div>
 
         <div id="qItemBox">
-          <label class="field"><span>품목 <small>가방에서</small></span><select id="qItem">
-            ${inv.length ? inv.map((i) => `<option value="${i.key}">${esc(i.name)} ×${i.qty}</option>`).join('') : '<option value="">가방이 비었습니다</option>'}
+          <label class="field"><span>품목 <small>가방에 없어도 됩니다</small></span><select id="qItem">
+            ${itemOptions.length ? itemOptions.map((i) => `<option value="${i.key}">${esc(i.name)} ×${i.qty}${i.qty ? '' : ' (가방에 없음)'}</option>`).join('') : '<option value="">아이템이 없습니다</option>'}
           </select></label>
           <label class="field"><span>필요 수량</span><input id="qQty" type="number" min="1" max="99" value="1" inputmode="numeric" /></label>
         </div>
@@ -975,7 +1055,7 @@
       } else {
         const key = $('#qItem').value;
         const group = (state.config.items[key] || {}).group;
-        job = group === 'fish' ? 'fisher' : group === 'crop' ? 'farmer' : group === 'material' ? 'blacksmith' : '';
+        job = { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior' }[group] || '';
       }
       $('#qJob').value = job;
       const meta = state.config.items[kind === 'item' ? $('#qItem').value : ''];
@@ -987,6 +1067,11 @@
       const el = $(sel);
       if (el) el.onchange = suggestQuestJob;
     });
+    if (opt) {
+      const sel = $('#qItem');
+      if (sel) sel.value = opt.item_key;
+      if (opt.qty) $('#qQty').value = Math.min(99, Math.max(1, Number(opt.qty) || 1));
+    }
     suggestQuestJob();
 
     $$('#qPresets button').forEach((b) => {
@@ -1209,13 +1294,14 @@
 
   function renderShop() {
     if (!state.shop) return;
+    const isSmith = state.user.job === 'blacksmith';
     const rows = [];
     state.shop.tools.forEach((t) => {
       rows.push(`<div class="shop-row">
         <span class="s-ico">${pixelSvg(TOOL_ICON[t.tool_type], 24)}</span>
         <div class="s-main"><div class="s-name">${esc(t.name)} <span class="muted small">+0</span></div><div class="s-desc">기본 도구</div></div>
         <span class="s-price">${fmt(t.price)}🪙</span>
-        <button class="mini-btn" data-shop="tool_${t.tool_type}">사기</button>
+        ${isSmith ? `<button class="mini-btn" data-shop="tool_${t.tool_type}">사기</button>` : '<span class="s-lock">대장장이 전용</span>'}
       </div>`);
     });
     state.shop.items.forEach((i) => {
@@ -1225,11 +1311,27 @@
         <div class="s-main"><div class="s-name">${esc(i.name)} <span class="muted small">판매 ${fmt(i.sell)}</span></div>
         <div class="s-desc">${esc(i.desc || '')}</div></div>
         <span class="s-price">${fmt(i.buy)}🪙</span>
-        <button class="mini-btn" data-shop="${i.key}">사기</button>
+        ${isSmith ? `<button class="mini-btn" data-shop="${i.key}">사기</button>` : '<span class="s-lock">대장장이 전용</span>'}
       </div>`);
     });
-    $('#shopItems').innerHTML = rows.join('');
-    $$('[data-shop]').forEach((b) => { b.onclick = () => shopBuy(b.dataset.shop); });
+    const gate = isSmith
+      ? ''
+      : `<div class="shop-gate">
+           <b>🔨 대장장이 전용 상점</b>
+           <p>구매는 대장장이만 할 수 있습니다. 필요한 재료는 의뢰 게시판에서 대장장이에게 부탁하거나 장터에서 구해 보세요.</p>
+           <div class="short-actions">
+             <button class="mini-btn" type="button" data-gate="quests">의뢰 게시판</button>
+             <button class="mini-btn" type="button" data-gate="buy">장터</button>
+           </div>
+         </div>`;
+    $('#shopItems').innerHTML = gate + rows.join('');
+    if (isSmith) $$('[data-shop]').forEach((b) => { b.onclick = () => shopBuy(b.dataset.shop); });
+    $$('[data-gate]').forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.gate === 'quests') { setMarketTab('quests'); return; }
+        jumpToMarket('all');
+      };
+    });
   }
 
   async function shopBuy(sku) {

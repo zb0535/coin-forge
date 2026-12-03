@@ -20,8 +20,8 @@ export const JOBS = {
     icon: '🔨',
     tool: 'hammer',
     action: '광석 채굴',
-    tagline: '강화 성공률 +10%p · 도구 제작',
-    desc: '광맥을 캐 강화석과 미스릴을 얻는다. 다른 직업의 도구를 제작할 수 있고, 어떤 도구든 강화할 때 성공률 +10%p를 받는다.',
+    tagline: '강화 성공률 +10%p · 상점 전용',
+    desc: '광맥을 캐 강화석과 미스릴을 얻는다. 대장간 상점은 대장장이만 이용할 수 있고, 다른 직업의 도구를 제작하며, 어떤 도구든 강화할 때 성공률 +10%p를 받는다.',
     buff: 'enhance +10%p',
   },
   fisher: {
@@ -48,7 +48,7 @@ export const JOBS = {
     tool: 'sword',
     action: '사냥하기',
     tagline: '상위 몬스터 · 광석 드랍',
-    desc: '검 등급이 높을수록 강한 몬스터와 마주친다. 처치하면 코인을 얻고 강화석·미스릴을 드랍한다.',
+    desc: '검 등급이 높을수록 강한 몬스터와 마주친다. 처치하면 코인을 얻고 강화석·미스릴을 드랍하며, 고블린 이상에게서는 용의 비늘도 얻는다.',
     buff: 'hunt coins + ore',
   },
 };
@@ -66,6 +66,8 @@ export const ITEMS = {
   stone: { name: '강화석', icon: '💎', sell: 30, buy: 90, group: 'material' },
   iron: { name: '철', icon: '⛓️', sell: 18, buy: 55, group: 'material' },
   mithril: { name: '미스릴', icon: '🔮', sell: 140, buy: 320, group: 'material' },
+
+  dragon_scale: { name: '용의 비늘', icon: '🐉', sell: 130, group: 'monster' },
 
   carp: { name: '잉어', icon: '🐟', sell: 6, group: 'fish' },
   salmon: { name: '은빛 송어', icon: '🐠', sell: 14, group: 'fish' },
@@ -88,9 +90,9 @@ export const ITEMS = {
   },
 };
 
-export const GROUPS = { material: '재료', fish: '물고기', crop: '작물', consumable: '소모품' };
+export const GROUPS = { material: '재료', fish: '물고기', crop: '작물', monster: '전리품', consumable: '소모품' };
 
-export const RARE_KEYS = new Set(['golden_carp', 'deep_tuna', 'treasure_box', 'golden_apple', 'mandrake', 'mithril']);
+export const RARE_KEYS = new Set(['golden_carp', 'deep_tuna', 'treasure_box', 'golden_apple', 'mandrake', 'mithril', 'dragon_scale']);
 
 export const TOOL_SHOP_PRICE = 450;
 export const CRAFT_COST_COINS = 80;
@@ -103,22 +105,22 @@ export const QUEST_REWARD_MAX = 100000;
 export const QUEST_NOTE_MAX = 40;
 
 /** 아이템 종류별 추천 직업 */
-export const GROUP_JOB = { fish: 'fisher', crop: 'farmer', material: 'blacksmith' };
+export const GROUP_JOB = { fish: 'fisher', crop: 'farmer', material: 'blacksmith', monster: 'warrior' };
 
 
 /* ------------------------------------------------------------------ 강화 */
 /** 목표 단계: [코인, 강화석, 성공%, 유지%, 하락%, 파괴%] */
 export const ENHANCE_STEPS = {
-  1: [40, 1, 95, 5, 0, 0],
-  2: [80, 2, 90, 8, 2, 0],
-  3: [150, 3, 82, 12, 5, 1],
-  4: [260, 5, 72, 15, 10, 3],
-  5: [420, 7, 62, 18, 15, 5],
-  6: [650, 9, 52, 20, 20, 8],
-  7: [950, 12, 43, 20, 24, 13],
-  8: [1400, 16, 34, 20, 29, 17],
-  9: [2000, 20, 26, 18, 33, 23],
-  10: [3000, 26, 18, 15, 36, 31],
+  1: [40, 1, 80, 20, 0, 0],
+  2: [80, 2, 70, 25, 5, 0],
+  3: [150, 3, 60, 28, 10, 2],
+  4: [260, 5, 50, 28, 17, 5],
+  5: [420, 7, 40, 30, 22, 8],
+  6: [650, 9, 30, 30, 28, 12],
+  7: [950, 12, 22, 28, 33, 17],
+  8: [1400, 16, 15, 25, 38, 22],
+  9: [2000, 20, 10, 22, 40, 28],
+  10: [3000, 25, 5, 20, 40, 35],
 };
 
 export const ENHANCE_OUTCOMES = ['success', 'maintain', 'down', 'destroy'];
@@ -131,6 +133,57 @@ export function enhanceCost(level) {
   const step = ENHANCE_STEPS[level + 1];
   if (!step) throw new Error('max_level');
   return { coins: step[0], stones: step[1] };
+}
+
+/**
+ * 망치를 +4강 이상으로 올릴 때 추가로 필요한 다른 직업의 자원.
+ * 대장장이 혼자서는 만들 수 없어 낚시꾼·농부·용사의 손이 필요하다.
+ */
+export const HAMMER_EXTRA_MATERIALS = {
+  4: { salmon: 2, pumpkin: 2 },
+  5: { golden_carp: 1, golden_apple: 1 },
+  6: { golden_carp: 2, golden_apple: 2, dragon_scale: 1 },
+  7: { deep_tuna: 1, mandrake: 1, dragon_scale: 2 },
+  8: { deep_tuna: 2, mandrake: 2, dragon_scale: 3 },
+  9: { deep_tuna: 3, mandrake: 3, dragon_scale: 4 },
+  10: { deep_tuna: 4, mandrake: 4, dragon_scale: 5 },
+};
+
+/** 도구 종류·목표 단계에 따른 추가 재료. 망치가 아니면 비어 있다. */
+export function enhanceExtra(toolType, targetLevel) {
+  if (toolType !== 'hammer') return {};
+  return HAMMER_EXTRA_MATERIALS[targetLevel] || {};
+}
+
+/** 추가 재료를 이름·직업까지 붙여 목록으로 만든다. */
+export function enhanceExtraList(toolType, targetLevel) {
+  return Object.entries(enhanceExtra(toolType, targetLevel)).map(([key, qty]) => {
+    const meta = ITEMS[key];
+    const group = meta.group;
+    const job = GROUP_JOB[group] || null;
+    return {
+      key,
+      qty,
+      name: meta.name,
+      icon: meta.icon,
+      group,
+      job,
+      job_name: job ? JOBS[job].name : null,
+      job_icon: job ? JOBS[job].icon : null,
+    };
+  });
+}
+
+/** 강화 1회 비용 묶음 — 코인·강화석·(망치면) 타 직업 재료. */
+export function enhanceStep(toolType, level) {
+  const step = ENHANCE_STEPS[level + 1];
+  if (!step) throw new Error('max_level');
+  return {
+    target: level + 1,
+    coins: step[0],
+    stones: step[1],
+    extra: enhanceExtraList(toolType, level + 1),
+  };
 }
 
 /** 확률표(%). 성공 보너스는 나머지(유지/하락/파괴)에 비례 배분한다. */
@@ -283,6 +336,11 @@ function rollHunt(level, rng = defaultRng) {
     items.stone = 1 + (level >= 6 && rng.random() < 0.35 ? 1 : 0);
   }
   if (rng.random() < 0.03 + 0.012 * level) items.mithril = 1;
+  // 용의 비늘은 고블린 이상 몬스터부터, 검 등급이 높을수록 잘 나온다.
+  if (picked.index >= 1) {
+    const scaleChance = 0.04 + 0.015 * level + 0.03 * (picked.index - 1);
+    if (rng.random() < Math.min(0.7, scaleChance)) items.dragon_scale = 1;
+  }
   return { items, coins, monster: name };
 }
 

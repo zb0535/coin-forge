@@ -15,7 +15,8 @@ import {
   CRAFT_COST_COINS,
   CRAFT_MATERIALS,
   enhanceBonus,
-  enhanceCost,
+  enhanceStep,
+  enhanceExtraList,
   enhanceDistribution,
   rollEnhance,
   rollActivity,
@@ -27,6 +28,7 @@ import {
   QUEST_REWARD_MAX,
   QUEST_NOTE_MAX,
   GROUP_JOB,
+  GROUPS,
 } from './catalog.js';
 import {
   q,
@@ -185,7 +187,7 @@ export async function onlineUsers(env, now) {
 
 /* ------------------------------------------------------------------ 직렬화 */
 
-function toolPayload(row, job) {
+function toolPayload(row, job, invMap) {
   const level = row.level;
   const data = {
     id: row.id,
@@ -197,11 +199,12 @@ function toolPayload(row, job) {
     next: null,
   };
   if (level < MAX_TOOL_LEVEL) {
-    const cost = enhanceCost(level);
+    const cost = enhanceStep(row.tool_type, level);
     data.next = {
-      target: level + 1,
+      target: cost.target,
       coins: cost.coins,
       stones: cost.stones,
+      extra: cost.extra.map((m) => ({ ...m, have: (invMap && invMap.get(m.key)) || 0 })),
       dist: enhanceDistribution(level, enhanceBonus(job)),
       base_dist: enhanceDistribution(level, 0),
     };
@@ -216,6 +219,7 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
     onlineCount(env, now),
   ]);
   const job = JOBS[user.job];
+  const invMap = new Map(invRows.map((r) => [r.item_key, r.qty]));
   const inventory = invRows
     .filter((r) => ITEMS[r.item_key])
     .map((r) => ({
@@ -236,7 +240,7 @@ export async function serializeUser(env, user, now, cdMs = COOLDOWN_MS) {
     job_icon: job.icon,
     action: job.action,
     coins: user.coins,
-    tools: toolRows.map((t) => toolPayload(t, user.job)),
+    tools: toolRows.map((t) => toolPayload(t, user.job, invMap)),
     equipped_level: level,
     inventory,
     odds: activityPreview(user.job, level),
@@ -304,11 +308,23 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
   const level = tool.level;
   if (level >= MAX_TOOL_LEVEL) throw new GameError('max_level', '이미 +10강입니다.');
 
-  const cost = enhanceCost(level);
+  const cost = enhanceStep(tool.tool_type, level);
   const bonus = enhanceBonus(user.job);
   if (user.coins < cost.coins) throw new GameError('not_enough_coins', `코인이 부족합니다. (필요 ${cost.coins})`);
   if ((await itemQty(env, user.id, 'stone')) < cost.stones) {
     throw new GameError('not_enough_stones', `강화석이 부족합니다. (필요 ${cost.stones})`);
+  }
+  for (const mat of cost.extra) {
+    const have = await itemQty(env, user.id, mat.key);
+    if (have < mat.qty) {
+      throw new GameError(
+        'not_enough_materials',
+        `강화 재료가 부족합니다. ${mat.name} ${mat.qty}개 필요 (보유 ${have})` +
+          (mat.job_name ? ` · ${mat.job_name}에게 구해야 합니다.` : ''),
+        400,
+        { item_key: mat.key, need: mat.qty, have, job: mat.job },
+      );
+    }
   }
   if (useCharm && (await itemQty(env, user.id, 'charm')) < 1) {
     throw new GameError('no_charm', '보호 부적이 없습니다.');
@@ -334,10 +350,17 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
   if (charmUsed) {
     checks.push({ sql: "(SELECT qty FROM inventory WHERE user_id=? AND item_key='charm') >= 1", params: [user.id] });
   }
+  for (const mat of cost.extra) {
+    checks.push({ sql: '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= ?', params: [user.id, mat.key, mat.qty] });
+  }
   const statements = guards(env, checks);
   statements.push(q(env, 'UPDATE users SET coins=coins-? WHERE id=?', cost.coins, user.id));
   statements.push(addItemStmt(env, user.id, 'stone', -cost.stones));
   statements.push(guardStmt(env, "(SELECT qty FROM inventory WHERE user_id=? AND item_key='stone') >= 0", [user.id]));
+  for (const mat of cost.extra) {
+    statements.push(addItemStmt(env, user.id, mat.key, -mat.qty));
+    statements.push(guardStmt(env, '(SELECT qty FROM inventory WHERE user_id=? AND item_key=?) >= 0', [user.id, mat.key]));
+  }
   if (charmUsed) statements.push(addItemStmt(env, user.id, 'charm', -1));
   statements.push(q(env, 'UPDATE tools SET level=? WHERE id=?', newLevel, toolId));
   statements.push(
@@ -359,7 +382,7 @@ export async function enhanceTool(env, user, toolId, useCharm, now, rng) {
     outcome,
     from_level: level,
     to_level: newLevel,
-    cost: { coins: cost.coins, stones: cost.stones },
+    cost: { coins: cost.coins, stones: cost.stones, extra: Object.fromEntries(cost.extra.map((m) => [m.key, m.qty])) },
     charm_used: charmUsed,
     bonus,
   };
@@ -420,6 +443,13 @@ export async function changeJob(env, user, job, now) {
 /* ------------------------------------------------------------------ NPC 상점 */
 
 export async function shopBuy(env, user, sku, qtyArg, now) {
+  if (user.job !== 'blacksmith') {
+    throw new GameError(
+      'forbidden',
+      '대장간 상점 구매는 대장장이만 이용할 수 있습니다. 대장장이에게 의뢰하거나 장터를 이용하세요.',
+      403,
+    );
+  }
   const qty = Number.isInteger(Number(qtyArg)) ? Number(qtyArg) : 1;
   if (qty < 1 || qty > 99) throw new GameError('bad_qty', '수량은 1~99개입니다.');
 
@@ -823,13 +853,14 @@ export function publicConfig(cdMs = COOLDOWN_MS) {
     ),
     tools: TOOLS,
     items: ITEMS,
-    groups: { material: '재료', fish: '물고기', crop: '작물', consumable: '소모품' },
+    groups: GROUPS,
     enhance_steps: Object.fromEntries(
       Object.entries(ENHANCE_STEPS).map(([level, step]) => [
         level,
         {
           coins: step[0],
           stones: step[1],
+          extra: enhanceExtraList('hammer', Number(level)),
           base: enhanceDistribution(Number(level) - 1, 0),
           blacksmith: enhanceDistribution(Number(level) - 1, 10),
         },
@@ -838,6 +869,7 @@ export function publicConfig(cdMs = COOLDOWN_MS) {
     shop: {
       tools: Object.fromEntries(Object.keys(TOOLS).map((t) => [t, TOOL_SHOP_PRICE])),
       items: Object.fromEntries(Object.entries(ITEMS).filter(([, v]) => v.buy).map(([k, v]) => [k, v.buy])),
+      blacksmith_only: true,
     },
   };
 }
@@ -849,6 +881,7 @@ export async function enhanceTable(env) {
       {
         coins: step[0],
         stones: step[1],
+        extra: enhanceExtraList('hammer', Number(level)),
         base: enhanceDistribution(Number(level) - 1, 0),
         blacksmith: enhanceDistribution(Number(level) - 1, 10),
       },

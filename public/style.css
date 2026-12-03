@@ -316,6 +316,19 @@ main { position: relative; z-index: 2; padding: 12px 12px 6px; display: flex; fl
 .enh { margin-top: 9px; border-top: 2px dashed #263047; padding-top: 9px; display: flex; flex-direction: column; gap: 8px; }
 .enh-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--dim); }
 .enh-cost { display: flex; gap: 9px; color: #ffe08a; }
+.enh-cost.short { color: var(--red); }
+.enh-mats { display: flex; flex-direction: column; gap: 3px; background: #141a28; border: 2px solid var(--line); padding: 6px 7px; }
+.m-cap { font-size: 10px; color: var(--faint); text-align: right; line-height: 1; }
+.mat { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--dim); }
+.mat .m-ico { width: 18px; display: flex; align-items: center; justify-content: center; }
+.mat .m-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mat .m-name small { margin-left: 4px; font-size: 10px; color: var(--faint); }
+.mat .m-qty { font-size: 11px; color: #9fd8a8; white-space: nowrap; }
+.mat .m-qty b { font-weight: 700; }
+.mat.short .m-name { color: var(--ink); }
+.mat.short .m-qty { color: var(--red); }
+.enh-short { display: flex; flex-direction: column; gap: 6px; font-size: 11px; line-height: 1.4; color: #ffb4b4; background: #2a1418; border: 2px solid #6b2b34; padding: 6px 7px; }
+.enh-short .short-actions { display: flex; gap: 6px; }
 .probs { display: flex; flex-direction: column; gap: 3px; }
 .prob { display: flex; align-items: center; gap: 6px; font-size: 11px; }
 .prob .p-l { width: 34px; color: var(--dim); }
@@ -356,6 +369,7 @@ main { position: relative; z-index: 2; padding: 12px 12px 6px; display: flex; fl
 .odds-table td:first-child, .odds-table th:first-child { text-align: left; color: var(--gold); }
 .odds-table .c-s { color: var(--green); } .odds-table .c-d { color: var(--red); }
 .odds-table .c-m { color: #a8bdd6; } .odds-table .c-h { color: var(--gold); }
+.odds-table .c-x { color: #9fd8a8; font-size: 10.5px; }
 
 /* ══════════════════════ 의뢰 게시판 ══════════════════════ */
 .board-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -429,6 +443,11 @@ main { position: relative; z-index: 2; padding: 12px 12px 6px; display: flex; fl
 .shop-row .s-name { font-size: 13px; }
 .shop-row .s-desc { font-size: 10.5px; color: var(--faint); }
 .shop-row .s-price { color: #ffe08a; font-size: 12.5px; }
+.shop-gate { display: flex; flex-direction: column; gap: 6px; background: #141a28; border: 3px solid var(--line); box-shadow: 3px 3px 0 rgba(0,0,0,.4); padding: 10px; margin-bottom: 8px; font-size: 12px; color: var(--dim); }
+.shop-gate b { color: var(--gold); font-size: 13px; }
+.shop-gate p { margin: 0; line-height: 1.5; }
+.shop-gate .short-actions { display: flex; gap: 6px; }
+.s-lock { font-size: 10.5px; color: var(--faint); border: 2px solid var(--line); padding: 3px 5px; white-space: nowrap; }
 
 /* ══════════════════════ 랭킹 ══════════════════════ */
 .rank-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }

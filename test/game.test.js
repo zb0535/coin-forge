@@ -156,6 +156,32 @@ test('강화 확률표는 합이 100이고 대장장이는 성공률 +10%p', () 
   }
 });
 
+test('강화 확률표는 요청한 수치대로이고 경계값에서 결과가 갈린다', () => {
+  assert.deepEqual(C.ENHANCE_STEPS, {
+    1: [40, 1, 80, 20, 0, 0],
+    2: [80, 2, 70, 25, 5, 0],
+    3: [150, 3, 60, 28, 10, 2],
+    4: [260, 5, 50, 28, 17, 5],
+    5: [420, 7, 40, 30, 22, 8],
+    6: [650, 9, 30, 30, 28, 12],
+    7: [950, 12, 22, 28, 33, 17],
+    8: [1400, 16, 15, 25, 38, 22],
+    9: [2000, 20, 10, 22, 40, 28],
+    10: [3000, 25, 5, 20, 40, 35],
+  });
+
+  // +0 → +1: 대장장이는 80+10 = 90% 성공 경계
+  assert.equal(C.rollEnhance(0, 10, rng([0.899])), 'success');
+  assert.equal(C.rollEnhance(0, 10, rng([0.901])), 'maintain');
+  // +9 → +10: 기본 5% 성공 / 25% 유지 / 65% 하락 / 100% 파괴 경계
+  assert.equal(C.rollEnhance(9, 0, rng([0.049])), 'success');
+  assert.equal(C.rollEnhance(9, 0, rng([0.05])), 'maintain');
+  assert.equal(C.rollEnhance(9, 0, rng([0.26])), 'down');
+  assert.equal(C.rollEnhance(9, 0, rng([0.66])), 'destroy');
+  const smith10 = C.enhanceDistribution(9, 10);
+  assert.ok(Math.abs(smith10.success - 15) < 0.15);
+});
+
 test('강화 성공 시 단계가 오르고 코인·강화석이 빠진다', async () => {
   const env = makeEnv();
   const { user } = await newUser(env, '대장이', 'blacksmith');
@@ -179,6 +205,10 @@ test('강화 파괴 시 +0으로 떨어지고, 부적을 쓰면 유지된다', a
   const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
   await q(env, 'UPDATE tools SET level=5 WHERE id=?', tool.id).run();
   await giveItem(env, user.id, 'stone', 20);
+  // +5 → +6 망치는 다른 직업의 재료도 함께 든다.
+  await giveItem(env, user.id, 'golden_carp', 2);
+  await giveItem(env, user.id, 'golden_apple', 2);
+  await giveItem(env, user.id, 'dragon_scale', 1);
   await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
 
   let fresh = await getUser(env, user.id);
@@ -188,6 +218,9 @@ test('강화 파괴 시 +0으로 떨어지고, 부적을 쓰면 유지된다', a
 
   await q(env, 'UPDATE tools SET level=5 WHERE id=?', tool.id).run();
   await giveItem(env, user.id, 'charm', 1);
+  await giveItem(env, user.id, 'golden_carp', 2);
+  await giveItem(env, user.id, 'golden_apple', 2);
+  await giveItem(env, user.id, 'dragon_scale', 1);
   fresh = await getUser(env, user.id);
   const saved = await G.enhanceTool(env, fresh, tool.id, true, 1_700_000_100_000, rng([0.999999]));
   assert.equal(saved.outcome, 'maintain');
@@ -231,7 +264,142 @@ test('대장장이 보너스가 실제 강화 확률에 반영된다', async () 
   const me = await G.serializeUser(env, fresh, 1_700_000_000_000, 0);
   assert.equal(me.bonus, 10);
   assert.equal(me.tools[0].next.dist.success, C.enhanceDistribution(0, 10).success);
-  assert.equal(me.tools[0].next.base_dist.success, 95);
+  assert.equal(me.tools[0].next.base_dist.success, 80);
+});
+
+/* ================================================================== 망치 타 직업 재료 */
+
+test('망치는 +3강까지는 다른 직업 재료 없이 강화된다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '대장이', 'blacksmith');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
+  await giveItem(env, user.id, 'stone', 50);
+
+  for (let step = 0; step < 3; step += 1) {
+    const fresh = await getUser(env, user.id);
+    const before = await G.serializeUser(env, fresh, 1_700_000_000_000 + step, 0);
+    const card = before.tools.find((t) => t.id === tool.id);
+    assert.deepEqual(card.next.extra, [], `+${card.next.target}에는 추가 재료가 없다`);
+    const res = await G.enhanceTool(env, fresh, tool.id, false, 1_700_000_000_000 + step, rng([0]));
+    assert.equal(res.outcome, 'success');
+    assert.deepEqual(res.cost.extra, {});
+  }
+
+  const after = await G.serializeUser(env, await getUser(env, user.id), 1_700_000_100_000, 0);
+  const card = after.tools.find((t) => t.id === tool.id);
+  assert.equal(card.level, 3);
+  // 다음(+4)부터 낚시꾼·농부 자원을 요구한다.
+  assert.deepEqual(card.next.extra.map((m) => [m.key, m.qty, m.job]), [
+    ['salmon', 2, 'fisher'],
+    ['pumpkin', 2, 'farmer'],
+  ]);
+  assert.deepEqual(card.next.extra.map((m) => m.have), [0, 0]);
+});
+
+test('망치 +4강에 타 직업 재료가 없으면 실패하고 아무것도 빠지지 않는다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '대장이', 'blacksmith');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE tools SET level=3 WHERE id=?', tool.id).run();
+  await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
+  await giveItem(env, user.id, 'stone', 20);
+
+  const before = await getUser(env, user.id);
+  await assert.rejects(
+    () => G.enhanceTool(env, before, tool.id, false, 1_700_000_000_000, rng([0])),
+    (e) => e.code === 'not_enough_materials' && e.extra.item_key === 'salmon' && e.extra.need === 2,
+  );
+  const after = await getUser(env, user.id);
+  const stone = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", user.id);
+  assert.equal(after.coins, before.coins);
+  assert.equal(stone.qty, 20);
+  assert.equal((await getTool(env, tool.id)).level, 3);
+
+  // 한 가지만 있어도 거부된다.
+  await giveItem(env, user.id, 'salmon', 2);
+  const halfReady = await getUser(env, user.id);
+  await assert.rejects(
+    () => G.enhanceTool(env, halfReady, tool.id, false, 1_700_000_000_100, rng([0])),
+    (e) => e.code === 'not_enough_materials' && e.extra.item_key === 'pumpkin',
+  );
+  const salmon = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='salmon'", user.id);
+  assert.equal(salmon.qty, 2);
+  assert.equal((await getUser(env, user.id)).coins, before.coins);
+});
+
+test('타 직업 재료를 갖추면 망치 강화가 차감·성공한다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '대장이', 'blacksmith');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE tools SET level=3 WHERE id=?', tool.id).run();
+  await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
+  await giveItem(env, user.id, 'stone', 20);
+  await giveItem(env, user.id, 'salmon', 3);
+  await giveItem(env, user.id, 'pumpkin', 2);
+
+  const before = await getUser(env, user.id);
+  const res = await G.enhanceTool(env, before, tool.id, false, 1_700_000_000_000, rng([0]));
+  assert.equal(res.outcome, 'success');
+  assert.equal(res.to_level, 4);
+  assert.deepEqual(res.cost.extra, { salmon: 2, pumpkin: 2 });
+
+  const after = await getUser(env, user.id);
+  assert.equal(after.coins, before.coins - C.ENHANCE_STEPS[4][0]);
+  const rows = await all(env, 'SELECT item_key, qty FROM inventory WHERE user_id=? ORDER BY item_key', user.id);
+  const inv = Object.fromEntries(rows.map((r) => [r.item_key, r.qty]));
+  assert.equal(inv.stone, 20 - C.ENHANCE_STEPS[4][1]);
+  assert.equal(inv.salmon, 1);
+  assert.equal(inv.pumpkin, 0);
+  assert.equal((await getTool(env, tool.id)).level, 4);
+});
+
+test('망치가 아닌 도구는 고강에서도 타 직업 재료를 요구하지 않는다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '낚시왕', 'fisher');
+  const rod = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE tools SET level=6 WHERE id=?', rod.id).run();
+  await q(env, 'UPDATE users SET coins=9000 WHERE id=?', user.id).run();
+  await giveItem(env, user.id, 'stone', 40);
+  const fresh = await getUser(env, user.id);
+  const me = await G.serializeUser(env, fresh, 1_700_000_000_000, 0);
+  assert.deepEqual(me.tools[0].next.extra, []);
+  const res = await G.enhanceTool(env, fresh, rod.id, false, 1_700_000_000_000, rng([0]));
+  assert.equal(res.outcome, 'success');
+  assert.equal(res.to_level, 7);
+  assert.deepEqual(res.cost.extra, {});
+});
+
+test('강화 확률표 응답에 망치 추가 재료가 실린다', async () => {
+  const env = makeEnv();
+  const table = await G.enhanceTable(env);
+  assert.deepEqual(table[3].extra, []);
+  assert.deepEqual(table[4].extra.map((m) => [m.key, m.qty]), [['salmon', 2], ['pumpkin', 2]]);
+  assert.deepEqual(table[10].extra.map((m) => [m.key, m.qty]), [
+    ['deep_tuna', 4],
+    ['mandrake', 4],
+    ['dragon_scale', 5],
+  ]);
+  const cfg = G.publicConfig(0);
+  assert.equal(cfg.groups.monster, '전리품');
+  assert.deepEqual(cfg.enhance_steps[6].extra.map((m) => m.job), ['fisher', 'farmer', 'warrior']);
+});
+
+test('용사는 고블린 이상을 잡으면 용의 비늘을 드랍한다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '용사님', 'warrior');
+  // 0.9 → 슬라임 무게(80)를 지나 고블린(20) 선택, 이후 코인·강화석·미스릴·비늘 판정
+  const hunted = await G.doActivity(env, user, 1_700_000_000_000, rng([0.9, 0.5, 0.99, 0.99, 0.01]));
+  assert.equal(hunted.monster, '고블린');
+  assert.ok(hunted.returns.some((r) => r.key === 'dragon_scale' && r.qty === 1));
+  const scale = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='dragon_scale'", user.id);
+  assert.equal(scale.qty, 1);
+
+  // 슬라임에게서는 나오지 않는다.
+  const other = await newUser(env, '견습생', 'warrior');
+  const slime = await G.doActivity(env, other.user, 1_700_000_000_100, rng([0.1, 0.5, 0.99, 0.99]));
+  assert.equal(slime.monster, '슬라임');
+  assert.equal(slime.returns.some((r) => r.key === 'dragon_scale'), false);
 });
 
 /* ================================================================== 장터 */
@@ -373,9 +541,9 @@ test('이미 더 좋은 도구가 있으면 하위 도구 구매를 막는다', 
   );
 });
 
-test('상점에서 사고팔 수 있고, 시세 통계가 쌓인다', async () => {
+test('상점 구매는 대장장이만, 판매는 모든 직업이 할 수 있다', async () => {
   const env = makeEnv();
-  const { user } = await newUser(env, '상점주인', 'fisher');
+  const { user } = await newUser(env, '상점주인', 'blacksmith');
   const bought = await G.shopBuy(env, user, 'stone', 2, 1000);
   assert.equal(bought.paid, 180);
   const afterBuy = await getUser(env, user.id);
@@ -390,6 +558,27 @@ test('상점에서 사고팔 수 있고, 시세 통계가 쌓인다', async () =
   const allSold = await G.shopSellAll(env, afterSell, ['fish', 'crop'], 1200);
   assert.equal(allSold.sold.carp, 3);
   assert.equal(allSold.earned, 18);
+
+  // 대장장이가 아니면 상점 구매는 403으로 막히고, 코인·아이템은 그대로다.
+  const fisher = await newUser(env, '낚시왕', 'fisher');
+  await assert.rejects(
+    () => G.shopBuy(env, fisher.user, 'stone', 2, 1300),
+    (e) => e.code === 'forbidden' && e.status === 403,
+  );
+  await assert.rejects(
+    () => G.shopBuy(env, fisher.user, 'tool_rod', 1, 1300),
+    (e) => e.code === 'forbidden' && e.status === 403,
+  );
+  const fisherAfter = await getUser(env, fisher.user.id);
+  assert.equal(fisherAfter.coins, C.START_COINS);
+  const fisherStone = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", fisher.user.id);
+  assert.equal(fisherStone, null);
+
+  // 판매는 직업과 상관없이 된다.
+  await giveItem(env, fisher.user.id, 'salmon', 2);
+  const fisherSold = await G.shopSell(env, fisherAfter, 'salmon', 2, 1400);
+  assert.equal(fisherSold.earned, 28);
+  assert.equal((await getUser(env, fisher.user.id)).coins, C.START_COINS + 28);
 });
 
 test('도구 제작은 대장장이만, 재료가 있어야 한다', async () => {
@@ -510,6 +699,22 @@ test('HTTP: 닉네임 중복은 409', async () => {
   const res = await http(env, '/api/register', { method: 'POST', body: { nickname: '같은이름', pin: '1234', job: 'fisher' } });
   assert.equal(res.status, 409);
   assert.equal((await res.json()).error.code, 'nickname_taken');
+});
+
+test('HTTP: 비대장장이 상점 구매는 403', async () => {
+  const env = makeEnv(0);
+  const reg = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP낚시', pin: '1234', job: 'fisher' } });
+  const { token } = await reg.json();
+  const res = await http(env, '/api/shop/buy', { method: 'POST', token, body: { sku: 'stone', qty: 1 } });
+  assert.equal(res.status, 403);
+  const body = await res.json();
+  assert.equal(body.error.code, 'forbidden');
+  assert.match(body.error.message, /대장장이만/);
+  const me = await (await http(env, '/api/me', { token })).json();
+  assert.equal(me.user.coins, C.START_COINS);
+  assert.equal((await http(env, '/api/config')).status, 200);
+  const cfg = await (await http(env, '/api/config')).json();
+  assert.equal(cfg.config.shop.blacksmith_only, true);
 });
 
 /* ================================================================== 의뢰 게시판 */
@@ -751,4 +956,43 @@ test('의뢰 게시판 HTTP 흐름: 등록 → 신청 → 승인', async () => {
   const missing = await http(env, '/api/quests/deliver', { method: 'POST', token: b.token, body: { quest_id: cj.quest.id } });
   assert.equal(missing.status, 400);
   assert.equal((await missing.json()).error.code, 'not_enough_items');
+});
+
+test('HTTP: 망치 +4강은 타 직업 재료가 없으면 400, 갖추면 강화된다', async () => {
+  const env = makeEnv(0);
+  const reg = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP장인', pin: '1234', job: 'blacksmith' } });
+  const { token, user } = await reg.json();
+  await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
+  await giveItem(env, user.id, 'stone', 10);
+  await q(env, 'UPDATE tools SET level=3 WHERE id=?', user.tools[0].id).run();
+
+  const me = await (await http(env, '/api/me', { token })).json();
+  const card = me.user.tools.find((t) => t.id === user.tools[0].id);
+  assert.equal(card.next.target, 4);
+  assert.deepEqual(card.next.extra.map((m) => [m.key, m.qty, m.have, m.job]), [
+    ['salmon', 2, 0, 'fisher'],
+    ['pumpkin', 2, 0, 'farmer'],
+  ]);
+
+  const blocked = await http(env, '/api/enhance', { method: 'POST', token, body: { tool_id: user.tools[0].id } });
+  assert.equal(blocked.status, 400);
+  const err = (await blocked.json()).error;
+  assert.equal(err.code, 'not_enough_materials');
+  assert.equal(err.item_key, 'salmon');
+  const still = await (await http(env, '/api/me', { token })).json();
+  assert.equal(still.user.tools.find((t) => t.id === user.tools[0].id).level, 3);
+  assert.equal(still.user.coins, 5000);
+
+  await giveItem(env, user.id, 'salmon', 2);
+  await giveItem(env, user.id, 'pumpkin', 2);
+  const ok = await http(env, '/api/enhance', { method: 'POST', token, body: { tool_id: user.tools[0].id } });
+  assert.equal(ok.status, 200);
+  const result = await ok.json();
+  assert.deepEqual(result.cost.extra, { salmon: 2, pumpkin: 2 });
+  const after = await (await http(env, '/api/me', { token })).json();
+  assert.equal(after.user.inventory.some((i) => i.key === 'salmon'), false);
+  const salmon = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='salmon'", user.id);
+  const pumpkin = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='pumpkin'", user.id);
+  assert.equal(salmon.qty, 0);
+  assert.equal(pumpkin.qty, 0);
 });
