@@ -1,0 +1,21 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "coin-forge"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# 정적 웹앱(HTML/CSS/JS)을 같은 Worker에서 서빙한다.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "none"
+
+# D1 데이터베이스. `npx wrangler d1 create coin-forge-db` 로 만든 뒤
+# 출력되는 database_id 를 아래에 붙여 넣는다.
+[[d1_databases]]
+binding = "DB"
+database_name = "coin-forge-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+# PIN 해시에 섞는 서버 측 문자열. 배포 시 `wrangler secret put PIN_PEPPER` 로 바꿔도 된다.
+PIN_PEPPER = "coin-forge-change-me"

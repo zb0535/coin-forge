@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
+<meta name="theme-color" content="#121622" />
+<title>COIN FORGE — 픽셀 대장간</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" />
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+
+<!-- ══════════════════════ 로그인 / 캐릭터 생성 ══════════════════════ -->
+<section id="screen-auth" class="screen auth">
+  <div class="auth-wrap">
+    <div class="logo-block">
+      <div class="logo-anvil" id="logoAnvil"></div>
+      <h1 class="logo">COIN<span>FORGE</span></h1>
+      <p class="logo-sub">강화하고, 의뢰하고, 거래하는 픽셀 대장간</p>
+    </div>
+
+    <div class="panel auth-panel">
+      <div class="seg" id="authTabs">
+        <button class="active" data-auth="login" type="button">로그인</button>
+        <button data-auth="join" type="button">새 캐릭터</button>
+      </div>
+
+      <form id="authForm" autocomplete="off">
+        <label class="field">
+          <span>닉네임</span>
+          <input id="inNick" type="text" maxlength="10" placeholder="2~10자" autocomplete="username" />
+        </label>
+        <label class="field">
+          <span>PIN <small>숫자 4자리</small></span>
+          <input id="inPin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="current-password" />
+        </label>
+
+        <div id="jobPick" class="jobpick hidden">
+          <p class="field-label">직업 선택 <small>전직은 나중에 2,000코인</small></p>
+          <div id="jobCards" class="job-grid"></div>
+          <p id="jobHint" class="muted small job-hint">직업을 고르면 특화 도구와 보너스를 받습니다.</p>
+        </div>
+
+        <p id="authError" class="form-error hidden"></p>
+        <button id="authSubmit" class="btn gold wide" type="submit">대장간 입장</button>
+      </form>
+    </div>
+    <p class="auth-foot">4자리 PIN은 간이 로그인입니다 · 닉네임만 알면 누구나 볼 수 있는 공개 랭킹이 있습니다</p>
+  </div>
+</section>
+
+<!-- ══════════════════════ 게임 ══════════════════════ -->
+<section id="screen-game" class="screen game hidden">
+  <header class="hud">
+    <div class="hud-who">
+      <span class="hud-avatar" id="hudIcon"></span>
+      <div class="hud-name">
+        <b id="hudNick">-</b>
+        <small id="hudJob">-</small>
+      </div>
+    </div>
+    <div class="hud-coins" id="hudCoins">
+      <span class="coin-ico" data-px="coin"></span>
+      <b id="coinValue">0</b>
+    </div>
+  </header>
+
+  <div class="hud-bar">
+    <span class="online-tag"><i></i><span id="onlineCount">0</span>명 접속</span>
+    <span class="chip small" id="toolChip">도구 +0</span>
+    <button class="icon-btn" id="menuBtn" type="button" aria-label="메뉴">≡</button>
+  </div>
+
+  <main id="main">
+    <!-- ───────── 활동 ───────── -->
+    <section id="tab-act" class="tabpanel">
+      <div class="panel hero">
+        <div class="hero-icon" id="actToolIcon"></div>
+        <div class="hero-text">
+          <p class="eyebrow" id="actEyebrow">대장장이 · 망치</p>
+          <h2 id="actToolName">망치 <span class="plus">+0</span></h2>
+          <div class="pips" id="actPips"></div>
+          <p class="hero-desc" id="actDesc"></p>
+        </div>
+      </div>
+
+      <button id="actionBtn" class="action-btn" type="button">
+        <span class="action-px" id="actionIcon"></span>
+        <span id="actionLabel">광석 채굴</span>
+        <span class="action-cd" id="actionCd"></span>
+      </button>
+      <div class="cdbar"><i id="cdFill"></i></div>
+
+      <div class="panel">
+        <div class="panel-head"><h3>방금 얻은 것</h3><span class="muted small" id="dropsHint">최근 8개</span></div>
+        <div id="dropFeed" class="drop-feed"><p class="empty">광맥 앞에 서 있습니다. 한 번 돌려 보세요!</p></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h3>가방</h3>
+          <button id="sellAllBtn" class="btn tiny" type="button">물고기·작물 전부 팔기</button>
+        </div>
+        <div id="inventory" class="inv-list"><p class="empty">가방이 비었습니다.</p></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h3>출현 확률</h3><span class="muted small">현재 도구 기준</span></div>
+        <ul id="activityOdds" class="odds"></ul>
+      </div>
+    </section>
+
+    <!-- ───────── 강화 ───────── -->
+    <section id="tab-forge" class="tabpanel hidden">
+      <div class="panel">
+        <div class="panel-head"><h3>내 도구</h3><span class="muted small" id="bonusNote"></span></div>
+        <div id="toolList" class="tool-list"></div>
+      </div>
+
+      <div class="panel" id="craftCard">
+        <div class="panel-head"><h3>도구 제작</h3><span class="tag">대장장이 전용</span></div>
+        <p class="muted small" id="craftCost"></p>
+        <div id="craftGrid" class="craft-grid"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h3>강화 확률표</h3><span class="muted small">+1 → +10</span></div>
+        <div class="table-wrap"><table class="odds-table" id="oddsTable"></table></div>
+        <p class="muted small">실패해도 코인과 강화석은 사라집니다. 대장장이는 성공률 +10%p.</p>
+      </div>
+    </section>
+
+    <!-- ───────── 거래소 (의뢰 게시판 / 장터 / 상점) ───────── -->
+    <section id="tab-market" class="tabpanel hidden">
+      <div class="seg main" id="marketSeg">
+        <button class="active" data-mtab="quests" type="button"><span data-px="scroll" data-size="17"></span> 의뢰</button>
+        <button data-mtab="buy" type="button"><span data-px="chest" data-size="17"></span> 장터</button>
+        <button data-mtab="shop" type="button"><span data-px="shop" data-size="17"></span> 상점</button>
+      </div>
+
+      <!-- 의뢰 게시판 -->
+      <div id="market-quests" class="mkt-pane">
+        <div class="board-head">
+          <div class="board-title"><span id="boardScroll"></span><div><b>의뢰 게시판</b><small id="questSummary">불러오는 중…</small></div></div>
+          <button id="newQuestBtn" class="btn gold small" type="button">+ 의&#8203;뢰 올리기</button>
+        </div>
+        <p class="board-hint">의뢰금을 걸어 등록 → 다른 유저가 납품 신청 → 의뢰자가 승인하면 아이템·코인이 정산됩니다. 거절하면 아이템은 신청자에게 돌아갑니다.</p>
+        <div class="chips" id="questFilters">
+          <button class="active" data-qfilter="all" type="button">전체</button>
+          <button data-qfilter="open" type="button">받을 수 있는</button>
+          <button data-qfilter="mine" type="button">내 의뢰</button>
+          <button data-qfilter="claimed" type="button">내 신청</button>
+        </div>
+        <div id="questList" class="quest-list"><p class="empty">게시판을 불러오는 중…</p></div>
+      </div>
+
+      <!-- 장터 -->
+      <div id="market-buy" class="mkt-pane hidden">
+        <div class="seg sub" id="marketSub">
+          <button class="active" data-sub="buy" type="button">사기</button>
+          <button data-sub="sell" type="button">팔기</button>
+          <button data-sub="mine" type="button">내 매물</button>
+        </div>
+
+        <div id="sub-buy">
+          <div class="chips" id="marketFilters">
+            <button class="active" data-filter="all" type="button">전체</button>
+            <button data-filter="material" type="button">재료</button>
+            <button data-filter="fish" type="button">물고기</button>
+            <button data-filter="crop" type="button">작물</button>
+            <button data-filter="tool" type="button">도구</button>
+          </div>
+          <div id="listingList" class="listing-list"><p class="empty">불러오는 중…</p></div>
+          <div class="panel">
+            <div class="panel-head"><h3>최근 거래</h3><span class="muted small">24시간 시세</span></div>
+            <div id="tradeFeed" class="trade-feed"></div>
+          </div>
+        </div>
+
+        <div id="sub-sell" class="hidden">
+          <div class="panel">
+            <div class="panel-head"><h3>장터에 내놓기</h3><span class="muted small" id="listQuota"></span></div>
+            <div class="field">
+              <span>종류</span>
+              <div class="seg sub" id="sellKind">
+                <button class="active" data-kind="item" type="button">아이템</button>
+                <button data-kind="tool" type="button">도구</button>
+              </div>
+            </div>
+            <label class="field"><span>품목</span><select id="sellItem"></select></label>
+            <div class="row">
+              <label class="field"><span>수량</span><input id="sellQty" type="number" min="1" max="99" value="1" inputmode="numeric" /></label>
+              <label class="field"><span>가격 <small id="sellPriceHint"></small></span><input id="sellPrice" type="number" min="1" max="500000" placeholder="코인" inputmode="numeric" /></label>
+            </div>
+            <button id="listBtn" class="btn gold wide" type="button">등록하기</button>
+            <p class="muted small">등록하면 아이템이 장터로 잠시 이동합니다. 취소하면 그대로 돌아옵니다.</p>
+          </div>
+        </div>
+
+        <div id="sub-mine" class="hidden">
+          <div id="myListings" class="listing-list"></div>
+        </div>
+      </div>
+
+      <!-- 상점 -->
+      <div id="market-shop" class="mkt-pane hidden">
+        <div class="panel">
+          <div class="panel-head"><h3>NPC 대장간 상점</h3><span class="muted small">장터보다 비쌉니다</span></div>
+          <div id="shopItems" class="shop-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────── 랭킹 ───────── -->
+    <section id="tab-rank" class="tabpanel hidden">
+      <div class="seg" id="rankSeg">
+        <button class="active" data-rtab="coins" type="button">코인 랭킹</button>
+        <button data-rtab="enhance" type="button">강화 랭킹</button>
+      </div>
+      <div class="panel"><ol id="rankList" class="rank-list"></ol></div>
+      <div class="panel">
+        <div class="panel-head"><h3>지금 접속 중</h3><span class="muted small" id="onlineNote">2분 기준</span></div>
+        <div id="onlineList" class="online-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" id="tabbar">
+    <button class="active" data-tab="act" type="button"><span data-px="pickaxe" data-size="22"></span>활동</button>
+    <button data-tab="forge" type="button"><span data-px="hammer" data-size="22"></span>강화</button>
+    <button data-tab="market" type="button"><span data-px="scroll" data-size="22"></span>거래소</button>
+    <button data-tab="rank" type="button"><span data-px="trophy" data-size="22"></span>랭킹</button>
+  </nav>
+</section>
+
+<!-- ══════════════════════ 오버레이 ══════════════════════ -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <button class="modal-x" id="modalX" type="button" aria-label="닫기">✕</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<div id="enhanceFx" class="fx hidden">
+  <div class="fx-inner">
+    <div class="fx-hammer" id="fxHammer"></div>
+    <p class="fx-title" id="fxTitle">강화</p>
+    <p class="fx-sub" id="fxSub"></p>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

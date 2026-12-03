@@ -1,0 +1,22 @@
+{
+  "name": "coin-forge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "직업 선택형 강화·거래 게임 — Cloudflare Workers + D1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:local": "node scripts/dev-server.js",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create coin-forge-db",
+    "db:init": "wrangler d1 execute coin-forge-db --file=./schema.sql --remote",
+    "db:init:local": "wrangler d1 execute coin-forge-db --file=./schema.sql --local",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

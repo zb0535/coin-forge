@@ -1,0 +1,754 @@
+/**
+ * 게임 로직 + HTTP 계층 테스트.
+ * 실제 D1 대신 node:sqlite 기반 D1 호환 어댑터로 같은 SQL/배치를 실행한다.
+ *   npm test
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import { D1Shim } from './d1-shim.js';
+import worker from '../src/index.js';
+import * as G from '../src/game.js';
+import * as C from '../src/catalog.js';
+import { first, all, q, guardStmt } from '../src/db.js';
+
+const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
+
+function makeEnv(cooldownMs = 0) {
+  const db = new D1Shim();
+  db.db.exec(SCHEMA);
+  return { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: String(cooldownMs) };
+}
+
+/** 배열을 순환하는 결정적 난수기 */
+function rng(seq = [0.5]) {
+  let i = 0;
+  return {
+    random() {
+      const v = seq[i % seq.length];
+      i += 1;
+      return v;
+    },
+  };
+}
+
+const getUser = (env, id) => first(env, 'SELECT * FROM users WHERE id=?', id);
+const getTool = (env, id) => first(env, 'SELECT * FROM tools WHERE id=?', id);
+
+async function giveItem(env, userId, key, qty) {
+  await q(env, 'INSERT INTO inventory(user_id, item_key, qty) VALUES(?,?,?) ON CONFLICT(user_id,item_key) DO UPDATE SET qty=qty+excluded.qty', userId, key, qty).run();
+}
+
+async function newUser(env, nickname, job, now = 1_700_000_000_000) {
+  const { token, user } = await G.register(env, { nickname, pin: '1234', job }, now);
+  return { token, user };
+}
+
+/* ================================================================== 가입/로그인 */
+
+test('가입하면 500코인과 직업 도구 +0을 받는다', async () => {
+  const env = makeEnv();
+  const { token, user } = await newUser(env, '대장이', 'blacksmith');
+  assert.ok(token.length >= 24);
+  assert.equal(user.coins, C.START_COINS);
+  assert.equal(user.job, 'blacksmith');
+  const tools = await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].tool_type, 'hammer');
+  assert.equal(tools[0].level, 0);
+  const session = await first(env, 'SELECT * FROM sessions WHERE token=?', token);
+  assert.equal(session.user_id, user.id);
+});
+
+test('PIN이 맞아야 로그인되고, 틀리면 401', async () => {
+  const env = makeEnv();
+  await newUser(env, '낚시왕', 'fisher');
+  const ok = await G.login(env, { nickname: '낚시왕', pin: '1234' }, 1_700_000_100_000);
+  assert.equal(ok.user.job, 'fisher');
+  await assert.rejects(
+    () => G.login(env, { nickname: '낚시왕', pin: '9999' }, 1_700_000_100_000),
+    (err) => err instanceof G.GameError && err.status === 401 && err.code === 'bad_credentials',
+  );
+  await assert.rejects(
+    () => G.login(env, { nickname: '없는사람', pin: '1234' }, 1_700_000_100_000),
+    (err) => err.status === 401,
+  );
+});
+
+test('닉네임 중복·형식·PIN 검증', async () => {
+  const env = makeEnv();
+  await newUser(env, '중복이', 'farmer');
+  await assert.rejects(() => newUser(env, '중복이', 'warrior'), (e) => e.code === 'nickname_taken' && e.status === 409);
+  await assert.rejects(() => newUser(env, '가', 'warrior'), (e) => e.code === 'bad_nickname');
+  await assert.rejects(() => newUser(env, '공백 닉', 'warrior'), (e) => e.code === 'bad_nickname');
+  await assert.rejects(
+    () => G.register(env, { nickname: '핀오류', pin: '12a4', job: 'warrior' }, 1),
+    (e) => e.code === 'bad_pin',
+  );
+  await assert.rejects(
+    () => G.register(env, { nickname: '직업오류', pin: '1234', job: 'mage' }, 1),
+    (e) => e.code === 'bad_job',
+  );
+});
+
+/* ================================================================== 활동 */
+
+test('낚시하면 물고기가 가방에 들어온다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '낚시왕', 'fisher');
+  const res = await G.doActivity(env, user, 1_700_000_000_000, rng([0.01, 0.5]));
+  assert.equal(res.returns.length, 1);
+  assert.equal(res.returns[0].key, 'carp');
+  const inv = await all(env, 'SELECT * FROM inventory WHERE user_id=?', user.id);
+  assert.equal(inv[0].item_key, 'carp');
+  assert.ok(inv[0].qty >= 1);
+});
+
+test('활동 쿨다운은 서버가 강제한다', async () => {
+  const env = makeEnv(2000);
+  const { user } = await newUser(env, '성급한손', 'fisher');
+  const t = 1_700_000_000_000;
+  await G.doActivity(env, user, t, rng([0.5, 0.5]));
+  await assert.rejects(
+    () => G.doActivity(env, { ...user, last_action: t }, t + 300, rng([0.5, 0.5])),
+    (e) => e.code === 'cooldown' && e.status === 429 && e.extra.remaining > 1,
+  );
+  const ok = await G.doActivity(env, { ...user, last_action: t }, t + 2100, rng([0.5, 0.5]));
+  assert.ok(ok.tool_level >= 0);
+});
+
+test('용사는 몬스터를 잡아 코인을 얻는다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '용사님', 'warrior');
+  const res = await G.doActivity(env, user, 1_700_000_000_000, rng([0, 0.5, 0.99, 0.99]));
+  assert.equal(res.monster, '슬라임');
+  assert.equal(res.coins, 6);
+  const fresh = await getUser(env, user.id);
+  assert.equal(fresh.coins, C.START_COINS + 6);
+});
+
+test('도구 등급이 오르면 희귀 드랍 확률이 오른다', async () => {
+  const low = C.activityPreview('fisher', 0);
+  const high = C.activityPreview('fisher', 10);
+  const find = (rows, name) => rows.find((r) => r.name === name).chance;
+  assert.ok(find(high, '황금 잉어') > find(low, '황금 잉어'));
+  assert.ok(find(high, '심해 참치') > find(low, '심해 참치'));
+  const total = low.reduce((s, r) => s + r.chance, 0);
+  assert.ok(Math.abs(total - 100) < 0.5, `확률 합 ${total}`);
+});
+
+/* ================================================================== 강화 */
+
+test('강화 확률표는 합이 100이고 대장장이는 성공률 +10%p', () => {
+  for (let level = 0; level < C.MAX_TOOL_LEVEL; level += 1) {
+    const base = C.enhanceDistribution(level, 0);
+    const smith = C.enhanceDistribution(level, C.enhanceBonus('blacksmith'));
+    const sum = (d) => d.success + d.maintain + d.down + d.destroy;
+    assert.ok(Math.abs(sum(base) - 100) < 0.05, `base ${level} sum ${sum(base)}`);
+    assert.ok(Math.abs(sum(smith) - 100) < 0.05, `smith ${level} sum ${sum(smith)}`);
+    assert.ok(smith.success >= base.success, '보너스는 성공률을 낮추지 않는다');
+    if (base.success + 10 < 99) {
+      assert.ok(Math.abs(smith.success - (base.success + 10)) < 0.15, `level ${level}`);
+    } else {
+      assert.equal(smith.success, 99);
+    }
+  }
+});
+
+test('강화 성공 시 단계가 오르고 코인·강화석이 빠진다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '대장이', 'blacksmith');
+  await G.shopBuy(env, user, 'stone', 2, 1_700_000_000_000);
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  const fresh = await getUser(env, user.id);
+  const before = fresh.coins;
+  const res = await G.enhanceTool(env, fresh, tool.id, false, 1_700_000_000_000, rng([0]));
+  assert.equal(res.outcome, 'success');
+  assert.equal(res.to_level, 1);
+  const after = await getUser(env, user.id);
+  assert.equal(after.coins, before - 40);
+  const stone = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", user.id);
+  assert.equal(stone.qty, 1);
+  assert.equal((await getTool(env, tool.id)).level, 1);
+});
+
+test('강화 파괴 시 +0으로 떨어지고, 부적을 쓰면 유지된다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '불운아', 'blacksmith');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE tools SET level=5 WHERE id=?', tool.id).run();
+  await giveItem(env, user.id, 'stone', 20);
+  await q(env, 'UPDATE users SET coins=5000 WHERE id=?', user.id).run();
+
+  let fresh = await getUser(env, user.id);
+  const destroyed = await G.enhanceTool(env, fresh, tool.id, false, 1_700_000_000_000, rng([0.999999]));
+  assert.equal(destroyed.outcome, 'destroy');
+  assert.equal(destroyed.to_level, 0);
+
+  await q(env, 'UPDATE tools SET level=5 WHERE id=?', tool.id).run();
+  await giveItem(env, user.id, 'charm', 1);
+  fresh = await getUser(env, user.id);
+  const saved = await G.enhanceTool(env, fresh, tool.id, true, 1_700_000_100_000, rng([0.999999]));
+  assert.equal(saved.outcome, 'maintain');
+  assert.equal(saved.charm_used, true);
+  assert.equal(saved.to_level, 5);
+  const charm = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='charm'", user.id);
+  assert.equal(charm.qty, 0);
+});
+
+test('강화 재료가 모자라면 거부되고 아무것도 빠지지 않는다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '가난한자', 'fisher');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  const before = await getUser(env, user.id);
+  await assert.rejects(
+    () => G.enhanceTool(env, before, tool.id, false, 1_700_000_000_000, rng([0])),
+    (e) => e.code === 'not_enough_stones',
+  );
+  const after = await getUser(env, user.id);
+  assert.equal(after.coins, before.coins);
+  assert.equal((await getTool(env, tool.id)).level, 0);
+});
+
+test('+10에서는 더 강화할 수 없다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '만렙', 'farmer');
+  const tool = (await all(env, 'SELECT * FROM tools WHERE owner_id=?', user.id))[0];
+  await q(env, 'UPDATE tools SET level=10 WHERE id=?', tool.id).run();
+  await giveItem(env, user.id, 'stone', 50);
+  const fresh = await getUser(env, user.id);
+  await assert.rejects(
+    () => G.enhanceTool(env, fresh, tool.id, false, 1, rng([0])),
+    (e) => e.code === 'max_level',
+  );
+});
+
+test('대장장이 보너스가 실제 강화 확률에 반영된다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '장인', 'blacksmith');
+  const fresh = await getUser(env, user.id);
+  const me = await G.serializeUser(env, fresh, 1_700_000_000_000, 0);
+  assert.equal(me.bonus, 10);
+  assert.equal(me.tools[0].next.dist.success, C.enhanceDistribution(0, 10).success);
+  assert.equal(me.tools[0].next.base_dist.success, 95);
+});
+
+/* ================================================================== 장터 */
+
+test('장터 등록 → 구매가 코인/아이템을 원자적으로 옮긴다', async () => {
+  const env = makeEnv();
+  const seller = await newUser(env, '장사꾼', 'blacksmith');
+  const buyer = await newUser(env, '손님', 'fisher');
+  await giveItem(env, seller.user.id, 'stone', 5);
+
+  const listing = await G.marketList(env, seller.user, { kind: 'item', item_key: 'stone', qty: 2, price: 45 }, 1_700_000_000_000);
+  assert.equal(listing.name, '강화석');
+  assert.equal(listing.qty, 2);
+  const invAfterList = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", seller.user.id);
+  assert.equal(invAfterList.qty, 3);
+
+  const freshBuyer = await getUser(env, buyer.user.id);
+  const res = await G.marketBuy(env, freshBuyer, listing.id, 1_700_000_100_000);
+  assert.equal(res.paid, 45);
+  assert.equal(res.coins, C.START_COINS - 45);
+
+  const sellerAfter = await getUser(env, seller.user.id);
+  assert.equal(sellerAfter.coins, C.START_COINS + 45);
+  const buyerStone = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", buyer.user.id);
+  assert.equal(buyerStone.qty, 2);
+  const sold = await first(env, 'SELECT * FROM market_listings WHERE id=?', listing.id);
+  assert.equal(sold.status, 'sold');
+  const trades = await all(env, 'SELECT * FROM trades WHERE listing_id=?', listing.id);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0].price, 45);
+});
+
+test('이미 팔린 매물은 두 번 살 수 없다 (중복 결제 차단)', async () => {
+  const env = makeEnv();
+  const seller = await newUser(env, '장사꾼', 'blacksmith');
+  await newUser(env, '손님', 'fisher');
+  const second = await newUser(env, '손님2', 'farmer');
+  await giveItem(env, seller.user.id, 'stone', 4);
+  const listing = await G.marketList(env, seller.user, { kind: 'item', item_key: 'stone', qty: 1, price: 10 }, 1000);
+
+  const secondFresh = await getUser(env, second.user.id);
+  await G.marketBuy(env, secondFresh, listing.id, 1100);
+  const secondAgain = await getUser(env, second.user.id);
+  await assert.rejects(
+    () => G.marketBuy(env, secondAgain, listing.id, 1200),
+    (e) => e.code === 'closed' && e.status === 409,
+  );
+  const buyer = await getUser(env, second.user.id);
+  assert.equal(buyer.coins, C.START_COINS - 10);
+  const sellerRow = await getUser(env, seller.user.id);
+  assert.equal(sellerRow.coins, C.START_COINS + 10);
+});
+
+test('코인이 모자라면 구매가 통째로 롤백된다', async () => {
+  const env = makeEnv();
+  const seller = await newUser(env, '장사꾼', 'blacksmith');
+  const buyer = await newUser(env, '가난뱅이', 'fisher');
+  await q(env, 'UPDATE users SET coins=10 WHERE id=?', buyer.user.id).run();
+  await giveItem(env, seller.user.id, 'stone', 2);
+  const listing = await G.marketList(env, seller.user, { kind: 'item', item_key: 'stone', qty: 1, price: 500 }, 1000);
+
+  await assert.rejects(
+    () => G.marketBuy(env, { ...buyer.user, coins: 10 }, listing.id, 1100),
+    (e) => e.code === 'not_enough_coins',
+  );
+  const row = await first(env, 'SELECT * FROM market_listings WHERE id=?', listing.id);
+  assert.equal(row.status, 'open');
+  const buyerStone = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='stone'", buyer.user.id);
+  assert.equal(buyerStone, null);
+  const sellerRow = await getUser(env, seller.user.id);
+  assert.equal(sellerRow.coins, C.START_COINS);
+});
+
+test('tx_guard가 실패하면 배치 전체가 롤백된다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '실험체', 'fisher');
+  const before = await getUser(env, user.id);
+  await assert.rejects(
+    () =>
+      env.DB.batch([
+        q(env, 'UPDATE users SET coins=coins-? WHERE id=?', before.coins + 1, user.id),
+        guardStmt(env, '(SELECT coins FROM users WHERE id=?) >= 0', [user.id]),
+      ]),
+    /tx_guard|CHECK/,
+  );
+  const after = await getUser(env, user.id);
+  assert.equal(after.coins, before.coins);
+});
+
+test('내 매물은 사거나 취소할 수 있고, 취소하면 돌아온다', async () => {
+  const env = makeEnv();
+  const me = await newUser(env, '혼자놀기', 'blacksmith');
+  await giveItem(env, me.user.id, 'iron', 3);
+  const listing = await G.marketList(env, me.user, { kind: 'item', item_key: 'iron', qty: 3, price: 60 }, 1000);
+  const mine = await getUser(env, me.user.id);
+  await assert.rejects(() => G.marketBuy(env, mine, listing.id, 1100), (e) => e.code === 'own_listing');
+
+  await G.marketCancel(env, mine, listing.id, 1200);
+  const row = await first(env, 'SELECT * FROM market_listings WHERE id=?', listing.id);
+  assert.equal(row.status, 'cancelled');
+  const inv = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='iron'", me.user.id);
+  assert.equal(inv.qty, 3);
+});
+
+test('도구도 장터에서 등급 그대로 거래된다', async () => {
+  const env = makeEnv();
+  const smith = await newUser(env, '대장이', 'blacksmith');
+  const fisher = await newUser(env, '낚시왕', 'fisher');
+  await giveItem(env, smith.user.id, 'iron', 4);
+  await giveItem(env, smith.user.id, 'stone', 3);
+  const crafted = await G.craft(env, await getUser(env, smith.user.id), 'rod', 1000);
+  await q(env, 'UPDATE tools SET level=2 WHERE id=?', crafted.id).run();
+
+  const listing = await G.marketList(env, await getUser(env, smith.user.id), { kind: 'tool', tool_id: crafted.id, price: 400 }, 1100);
+  assert.equal(listing.name, '+2 낚싯대');
+  const escrowed = await getTool(env, crafted.id);
+  assert.equal(escrowed.listed, 1);
+  assert.equal(escrowed.owner_id, smith.user.id);
+
+  await G.marketBuy(env, await getUser(env, fisher.user.id), listing.id, 1200);
+  const bought = await getTool(env, crafted.id);
+  assert.equal(bought.owner_id, fisher.user.id);
+  assert.equal(bought.listed, 0);
+  const me = await G.serializeUser(env, await getUser(env, fisher.user.id), 1300, 0);
+  assert.equal(me.equipped_level, 2);
+});
+
+test('이미 더 좋은 도구가 있으면 하위 도구 구매를 막는다', async () => {
+  const env = makeEnv();
+  const smith = await newUser(env, '대장이', 'blacksmith');
+  const fisher = await newUser(env, '낚시왕', 'fisher');
+  await giveItem(env, smith.user.id, 'iron', 4);
+  await giveItem(env, smith.user.id, 'stone', 3);
+  const crafted = await G.craft(env, await getUser(env, smith.user.id), 'rod', 1000);
+  const listing = await G.marketList(env, await getUser(env, smith.user.id), { kind: 'tool', tool_id: crafted.id, price: 500 }, 1100);
+  await assert.rejects(
+    () => G.marketBuy(env, { ...fisher.user, coins: 500 }, listing.id, 1200),
+    (e) => e.code === 'already_better_tool',
+  );
+});
+
+test('상점에서 사고팔 수 있고, 시세 통계가 쌓인다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '상점주인', 'fisher');
+  const bought = await G.shopBuy(env, user, 'stone', 2, 1000);
+  assert.equal(bought.paid, 180);
+  const afterBuy = await getUser(env, user.id);
+  assert.equal(afterBuy.coins, C.START_COINS - 180);
+
+  const sold = await G.shopSell(env, afterBuy, 'stone', 1, 1100);
+  assert.equal(sold.earned, 30);
+  const afterSell = await getUser(env, user.id);
+  assert.equal(afterSell.coins, C.START_COINS - 150);
+
+  await giveItem(env, user.id, 'carp', 3);
+  const allSold = await G.shopSellAll(env, afterSell, ['fish', 'crop'], 1200);
+  assert.equal(allSold.sold.carp, 3);
+  assert.equal(allSold.earned, 18);
+});
+
+test('도구 제작은 대장장이만, 재료가 있어야 한다', async () => {
+  const env = makeEnv();
+  const fisher = await newUser(env, '낚시왕', 'fisher');
+  await assert.rejects(
+    () => G.craft(env, fisher.user, 'rod', 1000),
+    (e) => e.code === 'not_blacksmith' && e.status === 403,
+  );
+  const smith = await newUser(env, '대장이', 'blacksmith');
+  await assert.rejects(() => G.craft(env, smith.user, 'rod', 1000), (e) => e.code === 'not_enough_materials');
+  await giveItem(env, smith.user.id, 'iron', 4);
+  await giveItem(env, smith.user.id, 'stone', 3);
+  const crafted = await G.craft(env, await getUser(env, smith.user.id), 'hoe', 1000);
+  assert.equal(crafted.tool_type, 'hoe');
+  const fresh = await getUser(env, smith.user.id);
+  assert.equal(fresh.coins, C.START_COINS - C.CRAFT_COST_COINS);
+});
+
+test('전직은 2000코드를 쓰고 직업을 바꾼다', async () => {
+  const env = makeEnv();
+  const { user } = await newUser(env, '전직생', 'fisher');
+  await assert.rejects(() => G.changeJob(env, user, 'warrior', 1000), (e) => e.code === 'not_enough_coins');
+  await q(env, 'UPDATE users SET coins=2500 WHERE id=?', user.id).run();
+  const fresh = await getUser(env, user.id);
+  const res = await G.changeJob(env, fresh, 'warrior', 1000);
+  assert.equal(res.job, 'warrior');
+  assert.equal((await getUser(env, user.id)).coins, 500);
+});
+
+/* ================================================================== 랭킹/접속 */
+
+test('랭킹과 접속자 수를 계산한다', async () => {
+  const env = makeEnv();
+  const a = await newUser(env, '부자', 'blacksmith');
+  await newUser(env, '보통', 'fisher');
+  await q(env, 'UPDATE users SET coins=9999 WHERE id=?', a.user.id).run();
+  const now = 1_700_000_000_000;
+  await q(env, 'UPDATE users SET last_active=? WHERE id IN (?,?)', now, a.user.id, a.user.id).run();
+  const board = await G.rankings(env, now);
+  assert.equal(board.coins[0].nickname, '부자');
+  assert.equal(board.coins[0].value, 9999);
+  assert.equal(board.online, 2);
+  assert.ok(board.enhance.length >= 2);
+});
+
+/* ================================================================== HTTP API */
+
+function http(env, path, { method = 'GET', token, body } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return worker.fetch(
+    new Request(`https://coin-forge.test${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+    env,
+  );
+}
+
+test('HTTP: 가입 → 활동 → 강화 → 장터 전체 흐름', async () => {
+  const env = makeEnv(0);
+  const cfgRes = await http(env, '/api/config');
+  assert.equal(cfgRes.status, 200);
+  const cfg = await cfgRes.json();
+  assert.ok(cfg.config.jobs.blacksmith);
+  assert.equal(cfg.config.start_coins, 500);
+
+  const reg = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP장인', pin: '1234', job: 'blacksmith' } });
+  assert.equal(reg.status, 201);
+  const { token, user } = await reg.json();
+  assert.equal(user.coins, 500);
+
+  const me = await http(env, '/api/me', { token });
+  assert.equal(me.status, 200);
+  assert.equal((await me.json()).user.nickname, 'HTTP장인');
+
+  const act = await http(env, '/api/action', { method: 'POST', token, body: {} });
+  assert.equal(act.status, 200);
+  const actJson = await act.json();
+  assert.ok(actJson.user.coins >= 500);
+
+  await http(env, '/api/shop/buy', { method: 'POST', token, body: { sku: 'stone', qty: 2 } });
+  const toolId = (await (await http(env, '/api/me', { token })).json()).user.tools[0].id;
+  const enh = await http(env, '/api/enhance', { method: 'POST', token, body: { tool_id: toolId } });
+  assert.equal(enh.status, 200);
+  assert.ok(['success', 'maintain', 'down', 'destroy'].includes((await enh.json()).outcome));
+
+  const market = await http(env, '/api/market', { token });
+  assert.equal(market.status, 200);
+  const mj = await market.json();
+  assert.deepEqual(mj.listings, []);
+  assert.equal(mj.max_listings, 8);
+});
+
+test('HTTP: 인증 없이 접근하면 401 JSON', async () => {
+  const env = makeEnv();
+  for (const [path, method] of [['/api/me', 'GET'], ['/api/action', 'POST'], ['/api/market', 'GET']]) {
+    const res = await http(env, path, { method, body: method === 'POST' ? {} : undefined });
+    assert.equal(res.status, 401);
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error.code, 'unauthorized');
+  }
+});
+
+test('HTTP: 없는 경로는 404 JSON', async () => {
+  const env = makeEnv();
+  const res = await http(env, '/api/nope');
+  assert.equal(res.status, 404);
+  assert.equal((await res.json()).error.code, 'not_found');
+});
+
+test('HTTP: 닉네임 중복은 409', async () => {
+  const env = makeEnv();
+  await http(env, '/api/register', { method: 'POST', body: { nickname: '같은이름', pin: '1234', job: 'fisher' } });
+  const res = await http(env, '/api/register', { method: 'POST', body: { nickname: '같은이름', pin: '1234', job: 'fisher' } });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).error.code, 'nickname_taken');
+});
+
+/* ================================================================== 의뢰 게시판 */
+
+async function questCoins(env, id) {
+  return (await getUser(env, id)).coins;
+}
+
+test('의뢰 등록: 의뢰금을 직접 정하고, 등록 시 코인이 예치된다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const quest = await G.createQuest(
+    env,
+    requester.user,
+    { kind: 'item', item_key: 'carp', qty: 3, reward: 120, note: '회 한 접시' },
+    1000,
+  );
+  assert.equal(quest.reward, 120);
+  assert.equal(quest.status, 'open');
+  assert.equal(quest.name, '잉어 3개');
+  assert.equal(quest.requester, '의뢰왕');
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 120);
+
+  const cancelled = await G.cancelQuest(env, await getUser(env, requester.user.id), quest.id, 2000);
+  assert.equal(cancelled.refund, 120);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS);
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'cancelled');
+});
+
+test('보상보다 코인이 적으면 의뢰를 올릴 수 없다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '가난한의뢰', 'farmer');
+  await assert.rejects(
+    () => G.createQuest(env, requester.user, { kind: 'item', item_key: 'wheat', qty: 1, reward: 99999 }, 1000),
+    (e) => e.code === 'not_enough_coins',
+  );
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS);
+});
+
+test('납품 신청은 아이템을 보류만 하고, 승인해야 지급·정산된다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const worker = await newUser(env, '일꾼', 'fisher');
+  await giveItem(env, worker.user.id, 'carp', 5);
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'carp', qty: 3, reward: 120 }, 1000);
+
+  const board = await G.questBoard(env, await getUser(env, worker.user.id), 1100);
+  const shown = board.quests.find((q) => q.id === quest.id);
+  assert.equal(shown.can_deliver, true);
+  assert.equal(shown.have, 5);
+
+  const submitted = await G.deliverQuest(env, await getUser(env, worker.user.id), quest.id, null, 2000);
+  assert.equal(submitted.status, 'pending_approval');
+
+  // 신청 단계: 아이템은 보류, 아직 아무에게도 지급되지 않음
+  const pendingQuest = await first(env, 'SELECT * FROM quests WHERE id=?', quest.id);
+  assert.equal(pendingQuest.status, 'pending_approval');
+  const workerCarp = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='carp'", worker.user.id);
+  assert.equal(workerCarp.qty, 2);
+  const requesterCarpPending = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='carp'", requester.user.id);
+  assert.equal(requesterCarpPending, null);
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 120);
+
+  // 의뢰자가 승인
+  const approved = await G.approveQuest(env, await getUser(env, requester.user.id), quest.id, 3000);
+  assert.equal(approved.status, 'completed');
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS + 120);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 120);
+  const received = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='carp'", requester.user.id);
+  assert.equal(received.qty, 3);
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'completed');
+  const delivery = await first(env, 'SELECT * FROM quest_deliveries WHERE quest_id=?', quest.id);
+  assert.equal(delivery.status, 'approved');
+
+  // 두 번 승인되지 않는다
+  const requesterAgain = await getUser(env, requester.user.id);
+  await assert.rejects(
+    () => G.approveQuest(env, requesterAgain, quest.id, 3100),
+    (e) => e.code === 'not_pending',
+  );
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS + 120);
+});
+
+test('거절하면 아이템이 신청자에게 돌아오고 의뢰는 다시 열린다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const worker = await newUser(env, '일꾼', 'fisher');
+  await giveItem(env, worker.user.id, 'salmon', 4);
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'salmon', qty: 2, reward: 90 }, 1000);
+
+  await G.deliverQuest(env, await getUser(env, worker.user.id), quest.id, null, 2000);
+  const rejected = await G.rejectQuest(env, await getUser(env, requester.user.id), quest.id, 3000);
+  assert.equal(rejected.status, 'open');
+
+  const returned = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='salmon'", worker.user.id);
+  assert.equal(returned.qty, 4);
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 90);
+  const row = await first(env, 'SELECT status FROM quests WHERE id=?', quest.id);
+  assert.equal(row.status, 'open');
+  const delivery = await first(env, 'SELECT * FROM quest_deliveries WHERE quest_id=?', quest.id);
+  assert.equal(delivery.status, 'rejected');
+});
+
+test('전체 흐름: 등록(금액 지정) → 신청 → 거절(반환·open) → 재신청 → 승인(정산)', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '수집가', 'warrior');
+  const worker = await newUser(env, '사냥꾼', 'fisher');
+  await giveItem(env, worker.user.id, 'golden_carp', 3);
+
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'golden_carp', qty: 2, reward: 250 }, 1000);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 250);
+
+  await G.deliverQuest(env, await getUser(env, worker.user.id), quest.id, null, 2000);
+  await G.rejectQuest(env, await getUser(env, requester.user.id), quest.id, 3000);
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'open');
+  assert.equal((await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='golden_carp'", worker.user.id)).qty, 3);
+
+  await G.deliverQuest(env, await getUser(env, worker.user.id), quest.id, null, 4000);
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'pending_approval');
+
+  const approved = await G.approveQuest(env, await getUser(env, requester.user.id), quest.id, 5000);
+  assert.equal(approved.status, 'completed');
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS + 250);
+  assert.equal(await questCoins(env, requester.user.id), C.START_COINS - 250);
+  assert.equal((await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='golden_carp'", requester.user.id)).qty, 2);
+  assert.equal((await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='golden_carp'", worker.user.id)).qty, 1);
+});
+
+test('아이템이 모자라면 신청이 거부되고 아무것도 이동하지 않는다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const worker = await newUser(env, '일꾼', 'fisher');
+  await giveItem(env, worker.user.id, 'carp', 1);
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'carp', qty: 3, reward: 120 }, 1000);
+  await assert.rejects(
+    () => G.deliverQuest(env, { ...worker.user, coins: 500 }, quest.id, null, 2000),
+    (e) => e.code === 'not_enough_items',
+  );
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'open');
+  assert.equal(await questCoins(env, worker.user.id), C.START_COINS);
+});
+
+test('도구 의뢰: 신청 시 잠기고, 승인되면 의뢰자에게 넘어간다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '도구수집가', 'warrior');
+  const smith = await newUser(env, '대장이', 'blacksmith');
+  await giveItem(env, smith.user.id, 'iron', 4);
+  await giveItem(env, smith.user.id, 'stone', 3);
+  await q(env, 'UPDATE users SET coins=3000 WHERE id=?', smith.user.id).run();
+  const crafted = await G.craft(env, await getUser(env, smith.user.id), 'rod', 1000);
+  await q(env, 'UPDATE tools SET level=2 WHERE id=?', crafted.id).run();
+
+  const quest = await G.createQuest(
+    env,
+    requester.user,
+    { kind: 'tool', tool_type: 'rod', min_level: 2, reward: 300, target_job: 'blacksmith' },
+    1100,
+  );
+  assert.equal(quest.name, '+2 이상 낚싯대');
+  assert.equal(quest.badge.job, 'blacksmith');
+
+  const board = await G.questBoard(env, await getUser(env, smith.user.id), 1200);
+  const shown = board.quests.find((q) => q.id === quest.id);
+  assert.equal(shown.deliverable_tool_id, crafted.id);
+  assert.equal(shown.can_deliver, true);
+
+  await G.deliverQuest(env, await getUser(env, smith.user.id), quest.id, crafted.id, 1300);
+  const escrowed = await getTool(env, crafted.id);
+  assert.equal(escrowed.listed, 1);
+  assert.equal(escrowed.owner_id, smith.user.id);
+
+  await G.approveQuest(env, await getUser(env, requester.user.id), quest.id, 1400);
+  const moved = await getTool(env, crafted.id);
+  assert.equal(moved.owner_id, requester.user.id);
+  assert.equal(moved.listed, 0);
+  assert.equal(moved.level, 2);
+});
+
+test('수락(찜)한 의뢰는 다른 사람이 신청할 수 없고, 수락을 풀면 다시 열린다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const a = await newUser(env, '수락자A', 'fisher');
+  const b = await newUser(env, '수락자B', 'fisher');
+  await giveItem(env, a.user.id, 'salmon', 2);
+  await giveItem(env, b.user.id, 'salmon', 2);
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'salmon', qty: 2, reward: 80 }, 1000);
+
+  await G.claimQuest(env, a.user, quest.id, 1100);
+  await assert.rejects(
+    () => G.deliverQuest(env, { ...b.user, coins: 500 }, quest.id, null, 1200),
+    (e) => e.code === 'claimed_by_other',
+  );
+  await assert.rejects(() => G.claimQuest(env, b.user, quest.id, 1300), (e) => e.code === 'closed');
+
+  await G.releaseQuest(env, a.user, quest.id, 1400);
+  assert.equal((await first(env, 'SELECT status FROM quests WHERE id=?', quest.id)).status, 'open');
+  await G.deliverQuest(env, { ...b.user, coins: 500 }, quest.id, null, 1500);
+  const approved = await G.approveQuest(env, await getUser(env, requester.user.id), quest.id, 1600);
+  assert.equal(approved.status, 'completed');
+});
+
+test('승인 대기 중에는 의뢰를 취소할 수 없다', async () => {
+  const env = makeEnv();
+  const requester = await newUser(env, '의뢰왕', 'warrior');
+  const worker = await newUser(env, '일꾼', 'fisher');
+  await giveItem(env, worker.user.id, 'carp', 2);
+  const quest = await G.createQuest(env, requester.user, { kind: 'item', item_key: 'carp', qty: 1, reward: 50 }, 1000);
+  await G.deliverQuest(env, await getUser(env, worker.user.id), quest.id, null, 1100);
+  const requesterFresh = await getUser(env, requester.user.id);
+  await assert.rejects(
+    () => G.cancelQuest(env, requesterFresh, quest.id, 1200),
+    (e) => e.code === 'pending',
+  );
+});
+
+test('의뢰 게시판 HTTP 흐름: 등록 → 신청 → 승인', async () => {
+  const env = makeEnv(0);
+  const regA = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP의뢰', pin: '1234', job: 'warrior' } });
+  const a = await regA.json();
+  const regB = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP일꾼', pin: '1234', job: 'fisher' } });
+  const b = await regB.json();
+
+  const created = await http(env, '/api/quests', {
+    method: 'POST',
+    token: a.token,
+    body: { kind: 'item', item_key: 'carp', qty: 1, reward: 50 },
+  });
+  assert.equal(created.status, 201);
+  const cj = await created.json();
+  assert.equal(cj.user.coins, 450);
+
+  const board = await http(env, '/api/quests', { token: b.token });
+  const bj = await board.json();
+  assert.equal(bj.quests.length, 1);
+  assert.equal(bj.quests[0].can_deliver, false);
+
+  const missing = await http(env, '/api/quests/deliver', { method: 'POST', token: b.token, body: { quest_id: cj.quest.id } });
+  assert.equal(missing.status, 400);
+  assert.equal((await missing.json()).error.code, 'not_enough_items');
+});

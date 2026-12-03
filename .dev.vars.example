@@ -1,0 +1,3 @@
+PIN_PEPPER=change-me-in-production
+# 로컬 개발 작업대 쿨다운(ms). 비우면 기본 2000
+# ACTION_COOLDOWN_MS=300
