@@ -14,7 +14,7 @@ not_found_handling = "none"
 [[d1_databases]]
 binding = "DB"
 database_name = "coin-forge-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "b6e73b2c-1bb0-456b-9f8e-516e741a1582"
 
 [vars]
 # PIN 해시에 섞는 서버 측 문자열. 배포 시 `wrangler secret put PIN_PEPPER` 로 바꿔도 된다.
