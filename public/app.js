@@ -2915,14 +2915,22 @@
   }
 
   /* ────────────── 방 상태 폴링 ────────────── */
+  // 대기실·환생 준비는 3초마다 확인해야 하고, 일반 플레이 중에는 방 상태가 거의 바뀌지 않으므로 6초로 줄인다.
+  const ROOM_POLL_MS = 3000;
+  const ROOM_POLL_PLAYING_MS = 6000;
   let roomTimer = null;
+  let roomPolledAt = 0;
   function startRoomPolling() {
     if (roomTimer) return;
-    roomTimer = setInterval(pollRoom, 3000);
+    roomTimer = setInterval(pollRoom, ROOM_POLL_MS);
   }
 
   async function pollRoom() {
     if (!state.user || document.hidden || state.busy) return;
+    const gap = state.room && state.room.status === 'playing' ? ROOM_POLL_PLAYING_MS : ROOM_POLL_MS;
+    const nowMs = Date.now();
+    if (nowMs - roomPolledAt < gap - 250) return;
+    roomPolledAt = nowMs;
     try {
       const data = await api('/room');
       const prev = state.room;

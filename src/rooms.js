@@ -25,38 +25,68 @@ import {
   rebirthBuffLines,
   rebirthUpgradeCost,
 } from './catalog.js';
-import { all, first, q, run, batch, guards, addItemStmt, newToken } from './db.js';
+import { all, first, q, batch, guards, addItemStmt, newToken } from './db.js';
 import { GameError } from './errors.js';
 import { ROOM_DDL, ROOM_COLUMNS, USER_COLUMNS, FARM_DDL } from './schema.js';
 
 /* ------------------------------------------------------------------ 스키마 */
 
-let bootstrapped = false;
+let bootstrappedDb = null; // 스키마를 이미 보장한 D1
+let runningFor = null; // 초기화가 진행 중인 D1
+let running = null; // 그 초기화 프로미스(같은 D1에 동시에 들어온 요청은 함께 기다린다)
 
 /** 테스트가 DB를 새로 만들 때 호출한다(운영에는 필요 없음). */
 export function resetRoomSchemaCache() {
-  bootstrapped = false;
+  bootstrappedDb = null;
+  runningFor = null;
+  running = null;
 }
 
-async function ensureColumn(env, table, column, decl) {
-  const cols = await all(env, `SELECT name FROM pragma_table_info('${table}')`);
-  if (!cols.length) return; // 테이블 자체가 없는 초기 DB — schema.sql로 만든 뒤 다음 요청에서 붙는다.
-  if (cols.some((c) => c.name === column)) return;
-  try {
-    await run(env, `ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
-  } catch (err) {
-    // 동시에 두 요청이 붙어 한쪽이 먼저 컬럼을 만들었을 수 있다.
-    if (!/duplicate column/i.test(String(err && err.message))) throw err;
-  }
-}
-
-/** 새 테이블·컬럼을 스스로 만든다(격리(SSR) 단위로 한 번만). */
+/**
+ * 새 테이블·컬럼을 스스로 만든다(DB마다 한 번).
+ * D1 왕복을 줄이려고 DDL 12개는 batch 한 번으로, 컬럼 확인은 pragma 조회 하나로 묶는다.
+ *  - 예전: CREATE 12회 + pragma 4회 + ALTER (순차 16왕복)
+ *  - 지금: batch 1회 + pragma 4개 병렬 1회 + (필요할 때만) ALTER batch 1회
+ */
 export async function ensureRoomSchema(env) {
-  if (bootstrapped) return;
-  // 방 진행도가 농장(밭·해금 작물)을 읽으므로 농장 테이블도 함께 보장한다.
-  for (const sql of [...ROOM_DDL, ...FARM_DDL]) await run(env, sql);
-  for (const [table, column, decl] of [...ROOM_COLUMNS, ...USER_COLUMNS]) await ensureColumn(env, table, column, decl);
-  bootstrapped = true;
+  if (bootstrappedDb === env.DB) return;
+  if (running && runningFor === env.DB) return running;
+  runningFor = env.DB;
+  running = (async () => {
+    await batch(env, [...ROOM_DDL, ...FARM_DDL].map((sql) => env.DB.prepare(sql)));
+    const columns = [...ROOM_COLUMNS, ...USER_COLUMNS];
+    const tables = [...new Set(columns.map(([table]) => table))];
+    const info = await Promise.all(
+      tables.map((table) => all(env, `SELECT name FROM pragma_table_info('${table}')`)),
+    );
+    const existing = new Map(tables.map((table, i) => [table, new Set(info[i].map((c) => c.name))]));
+    const adds = columns
+      .filter(([table, column]) => {
+        const names = existing.get(table);
+        // 테이블 자체가 없는 초기 DB — 다음 요청에서 schema.sql로 만들어진 뒤 붙는다.
+        return names && names.size && !names.has(column);
+      })
+      .map(([table, column, decl]) => env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`));
+    if (adds.length) {
+      try {
+        await batch(env, adds);
+      } catch (err) {
+        // 동시에 두 요청이 붙어 한쪽이 먼저 컬럼을 만들었을 수 있다 — 하나씩 다시 시도한다.
+        for (const stmt of adds) {
+          try {
+            await stmt.run();
+          } catch (again) {
+            if (!/duplicate column/i.test(String(again && again.message))) throw again;
+          }
+        }
+      }
+    }
+    bootstrappedDb = env.DB;
+  })().finally(() => {
+    runningFor = null;
+    running = null;
+  });
+  return running;
 }
 
 /* ------------------------------------------------------------------ 기본 조회 */
@@ -94,14 +124,19 @@ export async function roomBadgeOf(env, userId) {
   );
 }
 
-/** 방에 들어 있으면 'playing'일 때만 게임 플레이를 허용한다(방 밖은 기존처럼 자유). */
-export async function assertPlaying(env, user) {
-  const status = await roomStatusOf(env, user && user.id);
+/** 이미 읽어 둔 방 행으로 플레이 가능 여부만 판정한다(왕복 없음). */
+export function checkPlaying(room) {
+  const status = room ? room.status : null;
   if (!status || status === 'playing') return;
   if (status === 'waiting') {
     throw new GameError('room_waiting', '4명이 모여 방장이 게임을 시작해야 활동할 수 있습니다.', 409);
   }
   throw new GameError('room_rebirth', '환생 준비 중에는 활동할 수 없습니다. 새 회차를 시작해 주세요.', 409);
+}
+
+/** 방에 들어 있으면 'playing'일 때만 게임 플레이를 허용한다(방 밖은 기존처럼 자유). */
+export async function assertPlaying(env, user) {
+  checkPlaying(await roomOf(env, user && user.id));
 }
 
 export async function rebirthRow(env, userId) {
@@ -112,24 +147,29 @@ export async function rebirthRow(env, userId) {
   );
 }
 
-/** 유저의 현재 직업 기준 환생 상태(코인·레벨·효과). */
-export async function rebirthOf(env, user) {
-  const row = await rebirthRow(env, user.id);
-  const level = Number(row[user.job] || 0);
+/** user_rebirth 행 → 화면·계산에 쓰는 환생 상태. 조회를 병렬로 묶을 때 재사용한다. */
+export function rebirthShape(row, job) {
+  const base = row || { coins: 0, blacksmith: 0, fisher: 0, farmer: 0, warrior: 0 };
+  const level = Number(base[job] || 0);
   return {
-    coins: Number(row.coins || 0),
+    coins: Number(base.coins || 0),
     levels: {
-      blacksmith: Number(row.blacksmith || 0),
-      fisher: Number(row.fisher || 0),
-      farmer: Number(row.farmer || 0),
-      warrior: Number(row.warrior || 0),
+      blacksmith: Number(base.blacksmith || 0),
+      fisher: Number(base.fisher || 0),
+      farmer: Number(base.farmer || 0),
+      warrior: Number(base.warrior || 0),
     },
     level,
-    effects: rebirthEffects(user.job, level),
-    buffs: rebirthBuffLines(user.job, level),
+    effects: rebirthEffects(job, level),
+    buffs: rebirthBuffLines(job, level),
     next_cost: rebirthUpgradeCost(level),
     max_level: REBIRTH_MAX_LEVEL,
   };
+}
+
+/** 유저의 현재 직업 기준 환생 상태(코인·레벨·효과). */
+export async function rebirthOf(env, user) {
+  return rebirthShape(await rebirthRow(env, user.id), user.job);
 }
 
 async function membersOf(env, roomId) {
@@ -184,20 +224,19 @@ function memberShape(m, viewerId, ballots, rbCoins) {
 export async function roomPayload(env, viewer, now = Date.now()) {
   const room = await roomOf(env, viewer.id);
   if (!room) return null;
-  const members = await membersOf(env, room.id);
-  const vote = room.vote_id
-    ? await first(env, 'SELECT * FROM rebirth_votes WHERE id = ?', room.vote_id)
-    : null;
-  const ballots = vote
-    ? new Map((await all(env, 'SELECT user_id, choice FROM rebirth_ballots WHERE vote_id = ?', vote.id)).map((b) => [b.user_id, b.choice]))
-    : new Map();
-  const rbRows = members.length
-    ? await all(
-        env,
-        `SELECT user_id, coins FROM user_rebirth WHERE user_id IN (${members.map(() => '?').join(',')})`,
-        ...members.map((m) => m.user_id),
-      )
-    : [];
+  // 멤버·투표·표·환생 코인은 서로 독립이라 1왕복으로 모두 가져온다(예전에는 순차 4~5왕복).
+  const [members, vote, ballots, rbRows] = await Promise.all([
+    membersOf(env, room.id),
+    room.vote_id ? first(env, 'SELECT * FROM rebirth_votes WHERE id = ?', room.vote_id) : null,
+    room.vote_id ? all(env, 'SELECT user_id, choice FROM rebirth_ballots WHERE vote_id = ?', room.vote_id) : [],
+    all(
+      env,
+      'SELECT m.user_id, COALESCE(r.coins, 0) AS coins FROM room_members m ' +
+        'LEFT JOIN user_rebirth r ON r.user_id = m.user_id WHERE m.room_id = ?',
+      room.id,
+    ),
+  ]);
+  const ballotMap = new Map(ballots.map((b) => [b.user_id, b.choice]));
   const rbCoins = new Map(rbRows.map((r) => [r.user_id, r.coins]));
   const jobs = members.map((m) => m.job);
   const jobSet = new Set(jobs);
@@ -223,7 +262,7 @@ export async function roomPayload(env, viewer, now = Date.now()) {
     host_name: host ? host.nickname : null,
     is_host: isHost,
     size: ROOM_SIZE,
-    members: members.map((m) => memberShape(m, viewer.id, ballots, rbCoins)),
+    members: members.map((m) => memberShape(m, viewer.id, ballotMap, rbCoins)),
     count: members.length,
     full: members.length >= ROOM_SIZE,
     free_jobs: freeJobs(members),
@@ -238,10 +277,10 @@ export async function roomPayload(env, viewer, now = Date.now()) {
           id: vote.id,
           status: vote.status,
           pool: vote.pool,
-          yes: Array.from(ballots.values()).filter((c) => c === 'yes').length,
-          no: Array.from(ballots.values()).filter((c) => c === 'no').length,
+          yes: Array.from(ballotMap.values()).filter((c) => c === 'yes').length,
+          no: Array.from(ballotMap.values()).filter((c) => c === 'no').length,
           total: members.length,
-          my_choice: ballots.get(viewer.id) || null,
+          my_choice: ballotMap.get(viewer.id) || null,
           created_at: vote.created_at,
         }
       : null,
@@ -256,7 +295,7 @@ export async function roomPayload(env, viewer, now = Date.now()) {
         shareSum === room.pool && nextJobs.size === ROOM_SIZE,
     },
     me: mine
-      ? { share: mine.share, next_job: mine.next_job || mine.job, voted: ballots.get(viewer.id) || null }
+      ? { share: mine.share, next_job: mine.next_job || mine.job, voted: ballotMap.get(viewer.id) || null }
       : null,
     now,
   };

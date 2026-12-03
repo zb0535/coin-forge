@@ -66,6 +66,7 @@ import {
   restartRound,
   upgradeRebirth,
 } from './rooms.js';
+import { first } from './db.js';
 import { MAX_MARKET_LISTINGS } from './catalog.js';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
@@ -100,7 +101,8 @@ async function requireUser(request, env, now) {
   const token = readToken(request);
   const user = token ? await userFromToken(env, token) : null;
   if (!user) throw new GameError('unauthorized', '로그인이 필요합니다.', 401);
-  await touch(env, user, now);
+  // touch는 15초 쓰로틀 — 방금 읽은 last_active가 그 안이면 UPDATE 왕복 자체를 만들지 않는다.
+  if (Number(user.last_active || 0) < now - 15_000) await touch(env, user, now);
   return user;
 }
 
@@ -150,7 +152,8 @@ route('POST', '/api/action', async (req, env, now) => {
   const user = await requireUser(req, env, now);
   const body = await readBody(req);
   const result = await doActivity(env, user, now, undefined, body);
-  const fresh = await userFromToken(env, readToken(req));
+  // doActivity가 이미 최신 사용자 행을 읽어 두었으면 그대로 쓴다(세션 재조회 생략).
+  const fresh = result._user || (await userFromToken(env, readToken(req)));
   result.user = await serializeUser(env, fresh, now, cooldownMs(env));
   return json({ ok: true, ...result });
 });
@@ -405,21 +408,26 @@ route('POST', '/api/quests/reject', async (req, env, now) => {
 
 async function optionalRoomId(req, env) {
   const token = readToken(req);
-  const user = token ? await userFromToken(env, token) : null;
-  if (!user) return null;
-  const room = await roomOf(env, user.id);
-  return room ? room.id : null;
+  if (!token) return null;
+  // 세션 → 방 소속을 한 번에(SELECT 절 2회 → 1회).
+  const row = await first(
+    env,
+    'SELECT m.room_id FROM sessions s LEFT JOIN room_members m ON m.user_id = s.user_id WHERE s.token = ?',
+    token,
+  );
+  return row && row.room_id != null ? row.room_id : null;
 }
 
 route('GET', '/api/rankings', async (req, env, now) => {
   const roomId = await optionalRoomId(req, env);
-  const data = await rankings(env, now, roomId);
-  return json({ ok: true, ...data, online_users: await onlineUsers(env, now, roomId) });
+  const [data, users] = await Promise.all([rankings(env, now, roomId), onlineUsers(env, now, roomId)]);
+  return json({ ok: true, ...data, online_users: users });
 });
 
 route('GET', '/api/online', async (req, env, now) => {
   const roomId = await optionalRoomId(req, env);
-  return json({ ok: true, online: await onlineCount(env, now, roomId), users: await onlineUsers(env, now, roomId) });
+  const [online, users] = await Promise.all([onlineCount(env, now, roomId), onlineUsers(env, now, roomId)]);
+  return json({ ok: true, online, users });
 });
 
 /* --- 4인 방 · 환생 --- */
