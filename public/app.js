@@ -2326,12 +2326,12 @@
     $('#rankList').innerHTML = rows.length ? rows.map((r) => `
       <li class="${r.rank <= 3 ? 'top' + r.rank : ''} ${r.nickname === me ? 'me' : ''}">
         <span class="r-no">${r.rank <= 3 ? ['🥇', '🥈', '🥉'][r.rank - 1] : r.rank}</span>
-        <span class="r-name">${esc(r.nickname)} <small>${r.job_icon} ${esc(r.job_name)}${state.rankTab === 'enhance' ? ` · 도구 ${r.tools}개` : ''}</small></span>
+        <span class="r-name">${r.is_bot ? '🤖 ' : ''}${esc(r.nickname)} <small>${r.job_icon} ${esc(r.job_name)}${state.rankTab === 'enhance' ? ` · 도구 ${r.tools}개` : ''}</small></span>
         <span class="r-val">${fmt(r.value)}${state.rankTab === 'coins' ? '🪙' : '강'}</span>
       </li>`).join('') : '<p class="empty">아직 기록이 없습니다.</p>';
     $('#onlineNote').textContent = `${data.online}명 · 2분 기준`;
     $('#onlineList').innerHTML = data.online_users.length
-      ? data.online_users.map((o) => `<span class="online-chip"><i></i>${o.job_icon} ${esc(o.nickname)}</span>`).join('')
+      ? data.online_users.map((o) => `<span class="online-chip"><i></i>${o.is_bot ? '🤖 ' : ''}${o.job_icon} ${esc(o.nickname)}</span>`).join('')
       : '<p class="empty">지금은 아무도 없습니다.</p>';
   }
 
@@ -2492,8 +2492,8 @@
           <div class="muted small">코드를 기다리는 중</div></div>`);
         continue;
       }
-      slots.push(`<div class="room-slot filled ${m.me ? 'me' : ''}">
-        <div class="slot-top"><span>${i + 1}번 자리</span>${m.user_id === room.host_id ? '<span class="slot-host">방장</span>' : ''}</div>
+      slots.push(`<div class="room-slot filled ${m.me ? 'me' : ''} ${m.is_bot ? 'bot' : ''}">
+        <div class="slot-top"><span>${i + 1}번 자리</span><span class="slot-tags">${m.user_id === room.host_id ? '<span class="slot-host">방장</span>' : ''}${m.is_bot ? '<span class="slot-bot">🤖 봇</span>' : ''}</span></div>
         <div class="slot-job">${m.job_icon}</div>
         <div class="slot-nick">${esc(m.nickname)}${m.me ? ' (나)' : ''}</div>
         <div class="muted small">${esc(m.job_name)}</div></div>`);
@@ -2519,6 +2519,24 @@
     $('#roomHint').textContent = hint;
     $('#startBtn').disabled = !room.can_start;
     $('#startBtn').classList.toggle('hidden', !room.is_host);
+    const fillBtn = $('#fillBotsBtn');
+    const openSlots = room.size - room.count;
+    const canFill = Boolean(room.is_host && room.status === 'waiting' && openSlots > 0);
+    fillBtn.classList.toggle('hidden', !canFill);
+    fillBtn.disabled = !canFill;
+    if (canFill) fillBtn.textContent = `🤖 봇 채우기 (${openSlots}자리)`;
+  }
+
+  async function fillBotsNow() {
+    if (state.busy || !state.room) return;
+    state.busy = true;
+    try {
+      const data = await api('/rooms/fill-bots', { method: 'POST', body: {} });
+      state.room = data.room;
+      renderRoomScreen();
+      if (data.filled) toast(`🤖 봇 <b>${data.filled}명</b>이 들어왔습니다.`, 'gold');
+      else toast('빈 자리가 없습니다.', '');
+    } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
   }
 
   async function changeRoomJobNow(job) {
@@ -2630,7 +2648,12 @@
       const data = await api('/rooms/vote', { method: 'POST', body: {} });
       state.room = data.room;
       renderVoteBar();
-      toast(`환생 투표를 올렸습니다 · 코인 풀 <b>${fmt(data.pool)}</b>`, 'gold');
+      if (data.result === 'passed') {
+        toast(`✅ 전원 찬성! 환생 준비로 넘어갑니다 · 코인 풀 <b>${fmt(data.pool)}</b>`, 'gold');
+        showRebirth();
+      } else {
+        toast(`환생 투표를 올렸습니다 · 코인 풀 <b>${fmt(data.pool)}</b>`, 'gold');
+      }
     } catch (e) { toast(esc(e.message), 'bad'); } finally { state.busy = false; }
   }
 
@@ -2702,7 +2725,7 @@
           ? `<select data-myjob="1">${JOB_ORDER.map((j) => `<option value="${j}" ${(draft.jobs[m.user_id] === j) ? 'selected' : ''}>${jobIcon(j)} ${jobName(j)}</option>`).join('')}</select>`
           : `<span class="muted small">${jobIcon(draft.jobs[m.user_id])} ${esc(jobName(draft.jobs[m.user_id]))}</span>`);
       return `<div class="rb-row">
-        <div class="rb-who"><b>${esc(m.nickname)}${m.me ? ' (나)' : ''}${m.user_id === room.host_id ? ' 👑' : ''}</b>
+        <div class="rb-who"><b>${m.is_bot ? '🤖 ' : ''}${esc(m.nickname)}${m.me ? ' (나)' : ''}${m.user_id === room.host_id ? ' 👑' : ''}</b>
           <small>이번 직업 ${m.job_icon} ${esc(m.job_name)} · 누적 🪙 ${fmt(m.rebirth_coins)}</small></div>
         ${shareCtl}
         ${jobSelect}
@@ -2891,6 +2914,7 @@
       showAuth();
     };
     $('#startBtn').onclick = startRoomNow;
+    $('#fillBotsBtn').onclick = fillBotsNow;
     $('#leaveBtn').onclick = leaveRoomNow;
     $('#copyCode').onclick = copyRoomCode;
     $('#rbStartBtn').onclick = startNewRoundNow;

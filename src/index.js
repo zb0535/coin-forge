@@ -55,6 +55,7 @@ import {
   roomPayload,
   createRoom,
   joinRoom,
+  fillBots,
   changeRoomJob,
   leaveRoom,
   startRound,
@@ -439,6 +440,12 @@ route('POST', '/api/rooms/join', async (req, env, now) => {
   const body = await readBody(req);
   const { room, user: fresh } = await joinRoom(env, user, body, now);
   return json({ ok: true, room, user: await serializeUser(env, fresh, now, cooldownMs(env)) });
+});
+
+route('POST', '/api/rooms/fill-bots', async (req, env, now) => {
+  const user = await requireUser(req, env, now);
+  const result = await fillBots(env, user, now);
+  return json({ ok: true, ...result });
 });
 
 route('POST', '/api/rooms/job', async (req, env, now) => {

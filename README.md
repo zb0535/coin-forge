@@ -117,7 +117,7 @@ npm run dev:local        # http://localhost:8788 (DB: .local/coinforge.db)
 ### 2-3. 테스트
 
 ```bash
-npm test     # node --test, 63개 (가입/로그인, 4직업 활동·소모 자원, 미니게임 판정, 농장, 강화, 순환 재료, 장터, 의뢰, HTTP API)
+npm test     # node --test, 88개 (가입/로그인, 4직업 활동·소모 자원, 미니게임 판정, 농장, 강화, 순환 재료, 장터, 의뢰, 4인 방·환생, 대기실 봇 채우기·jsdom 화면, HTTP API)
 ```
 
 D1의 `prepare/bind/first/all/run/batch`를 그대로 구현한 어댑터로 **실제 SQL과 배치 트랜잭션**을
@@ -242,6 +242,7 @@ CHECK 위반 → **배치 전체 롤백**이 되게 했다.
 | GET | `/api/room` | 내 방 상태(멤버·투표·배분·진행도) |
 | POST | `/api/rooms` | 방 만들기 — 6자리 코드, 생성자가 방장 |
 | POST | `/api/rooms/join` | 코드로 참가 — `{code, job?}` (직업이 차 있으면 `available` 반환) |
+| POST | `/api/rooms/fill-bots` | 방장이 빈 직업마다 봇 채우기 (대기 중, 혼자 4인 테스트용) |
 | POST | `/api/rooms/job` | 대기실에서 내 직업 변경 |
 | POST | `/api/rooms/leave` | 대기실에서 나가기 (방장이 나가면 위임) |
 | POST | `/api/rooms/start` | 방장이 게임 시작 (4명·4직업 필요) |
@@ -259,7 +260,12 @@ CHECK 위반 → **배치 전체 롤백**이 되게 했다.
 운영 D1에는 `rooms`·`room_members`·`rebirth_votes`·`rebirth_ballots`·`user_rebirth` 테이블과
 `market_listings/quests/trades.room_id` 컬럼이 없지만, Worker가 첫 접근 때
 `CREATE TABLE IF NOT EXISTS` + `PRAGMA table_info` 확인 후 `ALTER TABLE ADD COLUMN`으로 스스로 만든다
-(`src/rooms.js` · `src/schema.js`, 수동 SQL 불필요).
+(`src/rooms.js` · `src/schema.js`, 수동 SQL 불필요). `users.is_bot`(대기실 봇)도 같은 방식으로 붙는다.
+
+대기실에서 방장이 **🤖 봇 채우기**를 누르면 빈 직업마다 봇(`봇(대장장이)` 등, `users.is_bot=1`)이
+들어와 혼자서도 4인 방을 시작할 수 있다. 봇은 일반 멤버와 같이 초기화되고, 환생 투표가 열리면
+바로 찬성표를 던진다. 그래서 방장 1명 + 봇 3명인 방은 투표를 여는 순간 `rebirth_setup`으로 넘어간다.
+사람이 둘 이상이면 봇만 자동 찬성하고 남은 사람의 표를 기다린다.
 
 ---
 

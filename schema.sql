@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS users (
   coins       INTEGER NOT NULL DEFAULT 0,
   created_at  INTEGER NOT NULL,
   last_active INTEGER NOT NULL DEFAULT 0,
-  last_action INTEGER NOT NULL DEFAULT 0
+  last_action INTEGER NOT NULL DEFAULT 0,
+  is_bot      INTEGER NOT NULL DEFAULT 0   -- 대기실 '봇 채우기'로 만든 봇 계정
 );
 
 CREATE TABLE IF NOT EXISTS sessions (

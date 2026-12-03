@@ -25,9 +25,9 @@ import {
   rebirthBuffLines,
   rebirthUpgradeCost,
 } from './catalog.js';
-import { all, first, q, run, batch, guards, addItemStmt } from './db.js';
+import { all, first, q, run, batch, guards, addItemStmt, newToken } from './db.js';
 import { GameError } from './errors.js';
-import { ROOM_DDL, ROOM_COLUMNS, FARM_DDL } from './schema.js';
+import { ROOM_DDL, ROOM_COLUMNS, USER_COLUMNS, FARM_DDL } from './schema.js';
 
 /* ------------------------------------------------------------------ 스키마 */
 
@@ -40,6 +40,7 @@ export function resetRoomSchemaCache() {
 
 async function ensureColumn(env, table, column, decl) {
   const cols = await all(env, `SELECT name FROM pragma_table_info('${table}')`);
+  if (!cols.length) return; // 테이블 자체가 없는 초기 DB — schema.sql로 만든 뒤 다음 요청에서 붙는다.
   if (cols.some((c) => c.name === column)) return;
   try {
     await run(env, `ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
@@ -54,7 +55,7 @@ export async function ensureRoomSchema(env) {
   if (bootstrapped) return;
   // 방 진행도가 농장(밭·해금 작물)을 읽으므로 농장 테이블도 함께 보장한다.
   for (const sql of [...ROOM_DDL, ...FARM_DDL]) await run(env, sql);
-  for (const [table, column, decl] of ROOM_COLUMNS) await ensureColumn(env, table, column, decl);
+  for (const [table, column, decl] of [...ROOM_COLUMNS, ...USER_COLUMNS]) await ensureColumn(env, table, column, decl);
   bootstrapped = true;
 }
 
@@ -134,7 +135,7 @@ export async function rebirthOf(env, user) {
 async function membersOf(env, roomId) {
   return all(
     env,
-    'SELECT m.*, u.nickname FROM room_members m JOIN users u ON u.id = m.user_id ' +
+    'SELECT m.*, u.nickname, u.is_bot FROM room_members m JOIN users u ON u.id = m.user_id ' +
       'WHERE m.room_id = ? ORDER BY m.joined_at, m.user_id',
     roomId,
   );
@@ -174,6 +175,7 @@ function memberShape(m, viewerId, ballots, rbCoins) {
     next_job_icon: next ? next.icon : null,
     voted: ballots.has(m.user_id) ? ballots.get(m.user_id) : null,
     rebirth_coins: rbCoins.get(m.user_id) || 0,
+    is_bot: Number(m.is_bot || 0) === 1,
     me: m.user_id === viewerId,
   };
 }
@@ -228,6 +230,7 @@ export async function roomPayload(env, viewer, now = Date.now()) {
     pickable_jobs: freeJobs(members, viewer.id),
     jobs_ready: members.length === ROOM_SIZE && jobSet.size === ROOM_SIZE,
     can_start: isHost && members.length === ROOM_SIZE && jobSet.size === ROOM_SIZE,
+    can_fill_bots: isHost && room.status === 'waiting' && members.length < ROOM_SIZE,
     pool: room.pool,
     progress,
     vote: vote
@@ -393,16 +396,142 @@ export async function leaveRoom(env, user, now = Date.now()) {
   const members = await membersOf(env, room.id);
   const statements = [q(env, 'DELETE FROM room_members WHERE user_id = ?', user.id)];
   const rest = members.filter((m) => m.user_id !== user.id);
-  if (!rest.length) {
+  const humansLeft = rest.filter((m) => Number(m.is_bot || 0) !== 1);
+  if (!humansLeft.length) {
+    // 사람이 하나도 남지 않으면 방을 닫고, 봇 멤버도 함께 내보낸다(다른 방에서 다시 쓴다).
+    statements.push(q(env, 'DELETE FROM room_members WHERE room_id = ?', room.id));
+    statements.push(q(env, 'UPDATE users SET last_active = 0 WHERE is_bot = 1 AND id NOT IN (SELECT user_id FROM room_members)'));
     statements.push(q(env, "UPDATE rooms SET status = 'closed', closed_at = ? WHERE id = ?", now, room.id));
     statements.push(q(env, 'DELETE FROM rebirth_ballots WHERE vote_id IN (SELECT id FROM rebirth_votes WHERE room_id = ?)', room.id));
     statements.push(q(env, 'DELETE FROM rebirth_votes WHERE room_id = ?', room.id));
   } else if (room.host_id === user.id) {
-    statements.push(q(env, 'UPDATE rooms SET host_id = ? WHERE id = ?', rest[0].user_id, room.id));
+    // 방장은 반드시 사람이어야 한다(봇에게 넘기지 않는다).
+    statements.push(q(env, 'UPDATE rooms SET host_id = ? WHERE id = ?', humansLeft[0].user_id, room.id));
   }
   statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'room_leave', room.code, now));
   await batch(env, statements);
   return { left: true };
+}
+
+/* ------------------------------------------------------------------ 봇 채우기 */
+
+/** 봇 닉네임은 직업 이름을 달아 사람이 바로 알아보게 한다. */
+function botNickname(job) {
+  return `봇(${JOBS[job].name})`;
+}
+
+/** 로그인용 내부 아이디 — 사람이 만든 닉네임과 절대 겹치지 않게 bot: 으로 시작한다. */
+function botLoginId(job) {
+  return `bot:${job}:${newToken().slice(0, 8)}`;
+}
+
+/** 봇 계정을 게임 시작 상태(코인·도구·가방·농장·환생 기록)로 되돌리는 문장들. */
+function botResetStatements(env, botId, job, now) {
+  const statements = [
+    q(env, 'UPDATE users SET job = ?, coins = ?, last_active = ?, last_action = 0, is_bot = 1 WHERE id = ?',
+      job, START_COINS, now, botId),
+    q(env, 'UPDATE tools SET level = 0, listed = 0 WHERE owner_id = ?', botId),
+    q(env, 'DELETE FROM inventory WHERE user_id = ?', botId),
+    q(env, 'DELETE FROM farm_plots WHERE user_id = ?', botId),
+    q(
+      env,
+      'INSERT INTO farm_state(user_id, plots, crops) VALUES(?,?,?) ' +
+        'ON CONFLICT(user_id) DO UPDATE SET plots = excluded.plots, crops = excluded.crops',
+      botId,
+      FARM_START_PLOTS,
+      'wheat',
+    ),
+    q(env, 'DELETE FROM user_rebirth WHERE user_id = ?', botId),
+  ];
+  const starter = ACTIVITY_SUPPLY[job];
+  if (starter) statements.push(addItemStmt(env, botId, starter, STARTER_SUPPLY_QTY));
+  return statements;
+}
+
+/**
+ * 대기 중인 방의 빈 직업마다 봇 멤버를 채운다(방장만).
+ * 방장 1명 + 봇 3명으로도 4인 방·환생 투표를 혼자 테스트할 수 있다.
+ * 봇 계정은 직업별로 놀고 있는 것을 다시 쓰고, 없으면 새로 만든다.
+ */
+export async function fillBots(env, user, now = Date.now()) {
+  const room = await roomOf(env, user.id);
+  if (!room) throw new GameError('no_room', '방에 들어 있지 않습니다.', 404);
+  if (room.host_id !== user.id) throw new GameError('not_host', '방장만 봇을 채울 수 있습니다.', 403);
+  if (room.status !== 'waiting') {
+    throw new GameError('room_started', '대기 중인 방에서만 봇을 채울 수 있습니다.', 409);
+  }
+  const members = await membersOf(env, room.id);
+  const free = freeJobs(members);
+  if (!free.length || members.length >= ROOM_SIZE) {
+    return { room: await roomPayload(env, user, now), filled: 0 };
+  }
+
+  let filled = 0;
+  for (const job of free) {
+    const idle = await first(
+      env,
+      'SELECT u.id FROM users u WHERE u.is_bot = 1 AND u.job = ? ' +
+        'AND u.id NOT IN (SELECT user_id FROM room_members) ORDER BY u.id LIMIT 1',
+      job,
+    );
+    const checks = [
+      { sql: "(SELECT status FROM rooms WHERE id = ?) = 'waiting'", params: [room.id] },
+      { sql: '(SELECT host_id FROM rooms WHERE id = ?) = ?', params: [room.id, user.id] },
+      { sql: '(SELECT COUNT(*) FROM room_members WHERE room_id = ?) < ?', params: [room.id, ROOM_SIZE] },
+    ];
+    try {
+      if (idle) {
+        const statements = guards(env, checks);
+        statements.push(...botResetStatements(env, idle.id, job, now));
+        statements.push(
+          q(env, 'INSERT INTO tools(owner_id, tool_type, level, listed, created_at) SELECT ?, ?, 0, 0, ? ' +
+            'WHERE NOT EXISTS(SELECT 1 FROM tools WHERE owner_id = ? AND listed = 0)',
+            idle.id, JOBS[job].tool, now, idle.id),
+        );
+        statements.push(
+          q(env, 'INSERT INTO room_members(user_id, room_id, job, next_job, share, joined_at) VALUES(?,?,?,NULL,0,?)',
+            idle.id, room.id, job, now),
+        );
+        statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'room_bot', job, now));
+        await batch(env, statements);
+      } else {
+        const login = botLoginId(job);
+        const statements = guards(env, checks);
+        statements.push(
+          q(
+            env,
+            'INSERT INTO users(nickname, nick_lower, pin_salt, pin_hash, job, coins, created_at, last_active, last_action, is_bot) ' +
+              'VALUES(?,?,?,?,?,?,?,?,0,1)',
+            botNickname(job), login, newToken(), newToken(), job, START_COINS, now, now,
+          ),
+        );
+        statements.push(
+          q(env, 'INSERT INTO tools(owner_id, tool_type, level, listed, created_at) ' +
+            'SELECT id, ?, 0, 0, ? FROM users WHERE nick_lower = ?', JOBS[job].tool, now, login),
+        );
+        const starter = ACTIVITY_SUPPLY[job];
+        if (starter) {
+          statements.push(
+            q(env, 'INSERT INTO inventory(user_id, item_key, qty) SELECT id, ?, ? FROM users WHERE nick_lower = ?',
+              starter, STARTER_SUPPLY_QTY, login),
+          );
+        }
+        statements.push(
+          q(env, 'INSERT INTO room_members(user_id, room_id, job, next_job, share, joined_at) ' +
+            'SELECT id, ?, ?, NULL, 0, ? FROM users WHERE nick_lower = ?', room.id, job, now, login),
+        );
+        statements.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'room_bot', job, now));
+        await batch(env, statements);
+      }
+      filled += 1;
+    } catch (err) {
+      if (err instanceof GameError) throw err;
+      throw new GameError('state_changed', '방 상태가 바뀌었습니다. 화면을 새로고침해 주세요.', 409);
+    }
+  }
+
+  const fresh = await first(env, 'SELECT * FROM users WHERE id = ?', user.id);
+  return { room: await roomPayload(env, fresh, now), filled };
 }
 
 /* ------------------------------------------------------------------ 시작 */
@@ -489,6 +618,31 @@ export async function roomProgress(env, roomId) {
 
 /* ------------------------------------------------------------------ 환생 투표 */
 
+/** 전원 찬성 → 풀을 나누고 rebirth_setup으로 넘긴다(사람·봇 공통). */
+async function closeVotePassed(env, room, vote, members, now, actorId) {
+  const total = members.length;
+  const base = Math.floor(vote.pool / total);
+  const remain = vote.pool - base * total;
+  const shares = new Map();
+  for (const m of members) shares.set(m.user_id, base);
+  if (remain > 0) shares.set(room.host_id, base + remain);
+  const pass = [
+    q(env, "UPDATE rebirth_votes SET status = 'passed', closed_at = ? WHERE id = ?", now, vote.id),
+  ];
+  for (const m of members) {
+    // 다음 회차 직업 기본값은 지금 직업(4직업이 이미 겹치지 않는다).
+    pass.push(
+      q(env, 'UPDATE room_members SET share = ?, next_job = ? WHERE user_id = ?', shares.get(m.user_id), m.job, m.user_id),
+    );
+  }
+  pass.push(
+    q(env, "UPDATE rooms SET status = 'rebirth_setup', pool = ?, pool_detail = ?, vote_id = ? WHERE id = ?",
+      vote.pool, vote.detail, vote.id, room.id),
+  );
+  pass.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', actorId, 'rebirth_pass', String(vote.id), now));
+  await batch(env, pass);
+}
+
 export async function openRebirthVote(env, user, now = Date.now()) {
   const room = await roomOf(env, user.id);
   if (!room) throw new GameError('no_room', '방에 들어 있지 않습니다.', 404);
@@ -500,6 +654,8 @@ export async function openRebirthVote(env, user, now = Date.now()) {
   }
   const members = await membersOf(env, room.id);
   if (members.length !== ROOM_SIZE) throw new GameError('need_four', '4명이 모두 있어야 환생 투표를 올릴 수 있습니다.', 409);
+  // 봇은 사람 대신 기다리지 않는다 — 투표가 열리면 바로 찬성한다.
+  const bots = members.filter((m) => Number(m.is_bot || 0) === 1);
 
   const progress = await roomProgress(env, room.id);
   const statements = guards(env, [
@@ -522,13 +678,38 @@ export async function openRebirthVote(env, user, now = Date.now()) {
   const inserted = res.find((r) => r.results && r.results.length && r.results[0].id);
   const voteId = inserted ? inserted.results[0].id : null;
 
-  await batch(env, [
+  const votes = [
     q(env, 'INSERT OR REPLACE INTO rebirth_ballots(vote_id, user_id, choice, ts) VALUES(?,?,?,?)', voteId, user.id, 'yes', now),
+    ...bots.map((b) =>
+      q(env, 'INSERT OR REPLACE INTO rebirth_ballots(vote_id, user_id, choice, ts) VALUES(?,?,?,?)', voteId, b.user_id, 'yes', now),
+    ),
+  ];
+  await batch(env, [
+    ...votes,
     q(env, 'UPDATE rooms SET vote_id = ?, pool = ?, pool_detail = ? WHERE id = ?', voteId, progress.pool, JSON.stringify(progress), room.id),
     q(env, 'UPDATE room_members SET share = 0 WHERE room_id = ?', room.id),
     q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'rebirth_vote', String(voteId), now),
   ]);
-  return { room: await roomPayload(env, user, now), vote_id: voteId, pool: progress.pool };
+
+  const voteRow = await first(env, 'SELECT * FROM rebirth_votes WHERE id = ?', voteId);
+  const ballots = await all(env, 'SELECT user_id, choice FROM rebirth_ballots WHERE vote_id = ?', voteId);
+  const yes = ballots.filter((b) => b.choice === 'yes').length;
+  const no = ballots.filter((b) => b.choice === 'no').length;
+  let result = 'counting';
+  if (no > 0) {
+    result = 'rejected';
+  } else if (yes >= members.length) {
+    // 사람이 방장 혼자면 봇들이 채워 4/4가 되는 순간 바로 환생 준비로 넘어간다.
+    result = 'passed';
+    await closeVotePassed(env, room, voteRow, members, now, user.id);
+  }
+  return {
+    room: await roomPayload(env, user, now),
+    vote_id: voteId,
+    pool: progress.pool,
+    result,
+    bots_voted: bots.length,
+  };
 }
 
 /** 찬성/반대 한 표. 반대가 하나라도 나오면 즉시 부결, 4명 전원 찬성이면 rebirth_setup. */
@@ -565,27 +746,7 @@ export async function castRebirthVote(env, user, choice, now = Date.now()) {
     ]);
   } else if (yes >= total) {
     result = 'passed';
-    const base = Math.floor(vote.pool / total);
-    const remain = vote.pool - base * total;
-    const hostId = room.host_id;
-    const shares = new Map();
-    for (const m of members) shares.set(m.user_id, base);
-    if (remain > 0) shares.set(hostId, base + remain);
-    const pass = [
-      q(env, "UPDATE rebirth_votes SET status = 'passed', closed_at = ? WHERE id = ?", now, vote.id),
-    ];
-    for (const m of members) {
-      // 다음 회차 직업 기본값은 지금 직업(4직업이 이미 겹치지 않는다).
-      pass.push(
-        q(env, 'UPDATE room_members SET share = ?, next_job = ? WHERE user_id = ?', shares.get(m.user_id), m.job, m.user_id),
-      );
-    }
-    pass.push(
-      q(env, "UPDATE rooms SET status = 'rebirth_setup', pool = ?, pool_detail = ?, vote_id = ? WHERE id = ?",
-        vote.pool, vote.detail, vote.id, room.id),
-    );
-    pass.push(q(env, 'INSERT INTO action_log(user_id, kind, detail, ts) VALUES(?,?,?,?)', user.id, 'rebirth_pass', String(vote.id), now));
-    await batch(env, pass);
+    await closeVotePassed(env, room, vote, members, now, user.id);
   }
   return { result, vote: { yes, no, total }, room: await roomPayload(env, user, now) };
 }

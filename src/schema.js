@@ -36,6 +36,9 @@ export const ROOM_COLUMNS = [
   ['trades', 'room_id', 'INTEGER'],
 ];
 
+/** 운영 D1의 users 테이블에는 봇 구분 컬럼이 없다(대기실 봇 채우기). */
+export const USER_COLUMNS = [['users', 'is_bot', 'INTEGER NOT NULL DEFAULT 0']];
+
 /** 농부 방치형 농장 — 방 진행도(농장 확장·작물 해금) 계산에도 필요하다. */
 export const FARM_DDL = [
   'CREATE TABLE IF NOT EXISTS farm_state (' +

@@ -1789,6 +1789,162 @@ test('용사 환생 효과 — 공격력·최대 HP가 오르고 배설물 드�
   assert.equal(heroRes.rebirth.buffs.length, 3);
 });
 
+/* ================================================================== 대기실 봇 채우기 */
+
+test('봇 채우기 — 방장만, 빈 직업마다 봇이 들어와 4/4로 시작할 수 있다', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '봇방장', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  const friend = await newUser(env, '친구', 'fisher');
+  await R.joinRoom(env, friend.user, { code: made.room.code }, 1100);
+
+  // 비방장·방 밖 유저는 채울 수 없다.
+  await assert.rejects(() => R.fillBots(env, friend.user, 1200), (e) => e.code === 'not_host' && e.status === 403);
+  const outsider = await newUser(env, '구경꾼', 'farmer');
+  await assert.rejects(() => R.fillBots(env, outsider.user, 1200), (e) => e.code === 'no_room' && e.status === 404);
+  assert.equal((await R.roomOf(env, host.user.id)).id, made.room.id);
+  assert.equal((await all(env, 'SELECT * FROM room_members WHERE room_id=?', made.room.id)).length, 2);
+
+  const filled = await R.fillBots(env, host.user, 1300);
+  assert.equal(filled.filled, 2);
+  assert.equal(filled.room.count, 4);
+  assert.equal(filled.room.full, true);
+  assert.equal(filled.room.jobs_ready, true);
+  assert.equal(filled.room.can_start, true);
+  assert.equal(filled.room.can_fill_bots, false);
+  const bots = filled.room.members.filter((m) => m.is_bot);
+  assert.deepEqual(bots.map((m) => m.job), ['farmer', 'warrior']);
+  assert.deepEqual(bots.map((m) => m.nickname), ['봇(농부)', '봇(용사)']);
+  assert.deepEqual(filled.room.members.filter((m) => !m.is_bot).map((m) => m.job), ['blacksmith', 'fisher']);
+
+  // 봇 계정도 일반 멤버처럼 도구 +0과 스타터 자원을 받는다.
+  const farmerBot = await first(env, 'SELECT * FROM users WHERE id=?', bots[0].user_id);
+  assert.equal(farmerBot.is_bot, 1);
+  assert.equal(farmerBot.coins, C.START_COINS);
+  assert.equal(farmerBot.job, 'farmer');
+  assert.match(farmerBot.nick_lower, /^bot:farmer:/);
+  const botTool = await first(env, 'SELECT * FROM tools WHERE owner_id=?', bots[0].user_id);
+  assert.equal(botTool.tool_type, 'hoe');
+  assert.equal(botTool.level, 0);
+  const botKit = await first(env, "SELECT qty FROM inventory WHERE user_id=? AND item_key='monster_dung'", bots[0].user_id);
+  assert.equal(botKit.qty, C.STARTER_SUPPLY_QTY);
+
+  // 이미 가득 찼으면 그대로 현재 방 상태를 돌려준다.
+  const again = await R.fillBots(env, host.user, 1350);
+  assert.equal(again.filled, 0);
+  assert.equal(again.room.count, 4);
+
+  // 시작한 뒤에는 채울 수 없다.
+  const started = await R.startRound(env, host.user, 1400);
+  assert.equal(started.room.status, 'playing');
+  assert.equal(started.room.members.filter((m) => m.is_bot).length, 2);
+  await assert.rejects(() => R.fillBots(env, host.user, 1500), (e) => e.code === 'room_started' && e.status === 409);
+});
+
+test('봇 포함 방 — 환생 투표를 열면 봇이 자동 찬성해 바로 rebirth_setup, 새 회차도 초기화', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '혼자방장', 'blacksmith');
+  await R.createRoom(env, host.user, {}, 1000);
+  const filled = await R.fillBots(env, host.user, 1100);
+  assert.equal(filled.filled, 3);
+  assert.equal(filled.room.count, 4);
+  await R.startRound(env, host.user, 1200);
+
+  // 방장 1명 + 봇 3명 → 투표를 여는 순간 4/4 찬성으로 rebirth_setup
+  const vote = await R.openRebirthVote(env, host.user, 1300);
+  assert.equal(vote.result, 'passed');
+  assert.equal(vote.bots_voted, 3);
+  assert.equal(vote.room.status, 'rebirth_setup');
+  assert.equal(vote.room.vote.status, 'passed');
+  assert.equal(vote.room.vote.yes, 4);
+  assert.equal(vote.room.vote.total, 4);
+  assert.equal(vote.room.setup.shares_ok, true);
+  assert.equal(vote.room.setup.jobs_ok, true);
+  assert.equal(vote.room.setup.can_restart, true);
+  assert.equal(vote.room.members.reduce((s, m) => s + m.share, 0), vote.pool);
+  const botVotes = await all(env, "SELECT choice FROM rebirth_ballots WHERE vote_id=? AND user_id IN (SELECT id FROM users WHERE is_bot=1)", vote.vote_id);
+  assert.deepEqual(botVotes.map((b) => b.choice), ['yes', 'yes', 'yes']);
+
+  // 배분·직업을 그대로 두고 새 회차만 돌려도 봇이 함께 초기화된다.
+  const ids = vote.room.members.map((m) => m.user_id);
+  const sharesBefore = Object.fromEntries(vote.room.members.map((m) => [m.user_id, m.share]));
+  const nextJobs = { [ids[0]]: 'fisher', [ids[1]]: 'farmer', [ids[2]]: 'warrior', [ids[3]]: 'blacksmith' };
+  const setup = await R.setupRoom(env, host.user, { jobs: nextJobs }, 1400);
+  assert.equal(setup.room.setup.can_restart, true);
+  const restarted = await R.restartRound(env, host.user, 1500);
+  assert.equal(restarted.room.status, 'playing');
+  assert.equal(restarted.round, 2);
+  assert.deepEqual(restarted.room.members.map((m) => m.job), ['fisher', 'farmer', 'warrior', 'blacksmith']);
+  for (const m of restarted.room.members.filter((x) => x.is_bot)) {
+    const row = await first(env, 'SELECT * FROM users WHERE id=?', m.user_id);
+    assert.equal(row.coins, C.START_COINS);
+    assert.equal(row.job, m.job);
+    const rb = await first(env, 'SELECT coins FROM user_rebirth WHERE user_id=?', m.user_id);
+    assert.equal(rb.coins, sharesBefore[m.user_id]); // 배분은 user_rebirth에 누적된다
+  }
+
+  // 2회차도 봇 자동 찬성으로 바로 넘어간다.
+  const again = await R.openRebirthVote(env, host.user, 1600);
+  assert.equal(again.result, 'passed');
+  assert.equal(again.room.status, 'rebirth_setup');
+  assert.equal(again.room.round, 2);
+});
+
+test('사람이 둘 이상 섞이면 봇만 자동 찬성하고 남은 사람 표를 기다린다(반대하면 부결)', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '혼합방장', 'blacksmith');
+  const made = await R.createRoom(env, host.user, {}, 1000);
+  const friend = await newUser(env, '혼합친구', 'fisher');
+  await R.joinRoom(env, friend.user, { code: made.room.code }, 1100);
+  await R.fillBots(env, host.user, 1200);
+  await R.startRound(env, host.user, 1300);
+
+  const opened = await R.openRebirthVote(env, host.user, 1400);
+  assert.equal(opened.result, 'counting');
+  assert.equal(opened.room.status, 'playing');
+  assert.equal(opened.room.vote.yes, 3); // 방장 + 봇 2
+  assert.equal(opened.room.vote.total, 4);
+
+  const rejected = await R.castRebirthVote(env, friend.user, 'no', 1500);
+  assert.equal(rejected.result, 'rejected');
+  assert.equal(rejected.room.status, 'playing');
+
+  const again = await R.openRebirthVote(env, host.user, 1600);
+  assert.equal(again.result, 'counting');
+  const passed = await R.castRebirthVote(env, friend.user, 'yes', 1700);
+  assert.equal(passed.result, 'passed');
+  assert.equal(passed.room.status, 'rebirth_setup');
+  assert.equal(passed.vote.yes, 4);
+});
+
+test('봇은 방에 남지 않는다 — 방장이 나가면 방이 닫히고 다음 방에서 다시 쓴다', async () => {
+  const env = makeEnv();
+  const host = await newUser(env, '재사용방장', 'blacksmith');
+  await R.createRoom(env, host.user, {}, 1000);
+  const filled = await R.fillBots(env, host.user, 1100);
+  const botIds = filled.room.members.filter((m) => m.is_bot).map((m) => m.user_id);
+
+  await R.leaveRoom(env, host.user, 1200);
+  const closed = await first(env, 'SELECT status FROM rooms WHERE id=?', filled.room.id);
+  assert.equal(closed.status, 'closed');
+  assert.equal((await all(env, 'SELECT * FROM room_members WHERE room_id=?', filled.room.id)).length, 0);
+  // 봇 계정 자체는 남아 있어 다음 방에서 다시 쓸 수 있다.
+  assert.equal((await all(env, 'SELECT id FROM users WHERE is_bot=1')).length, 3);
+
+  const second = await R.createRoom(env, host.user, {}, 1300);
+  const refilled = await R.fillBots(env, host.user, 1400);
+  assert.equal(refilled.filled, 3);
+  assert.deepEqual(
+    refilled.room.members.filter((m) => m.is_bot).map((m) => m.user_id),
+    botIds,
+  );
+  assert.equal(second.room.is_host, true);
+  // 재사용한 봇도 시작 상태로 초기화된다.
+  const bot = await first(env, 'SELECT * FROM users WHERE id=?', botIds[0]);
+  assert.equal(bot.coins, C.START_COINS);
+  assert.equal((await first(env, 'SELECT COUNT(*) AS n FROM inventory WHERE user_id=?', botIds[0])).n >= 0, true);
+});
+
 /* ================================================================== 운영 D1 호환 */
 
 test('운영 D1 호환 — 예전 스키마에서도 방 테이블·room_id 컬럼을 스스로 만든다', async () => {
@@ -1815,6 +1971,39 @@ test('운영 D1 호환 — 예전 스키마에서도 방 테이블·room_id 컬�
   await R.ensureRoomSchema(env);
   const again = await all(env, "SELECT name FROM pragma_table_info('market_listings')");
   assert.equal(again.filter((c) => c.name === 'room_id').length, 1);
+});
+
+test('운영 D1 호환 — 예전 users 테이블에도 is_bot 컬럼을 스스로 붙인다', async () => {
+  // 봇 구분 컬럼이 생기기 전의 users 테이블을 그대로 재현한다.
+  const legacy = SCHEMA.split('-- @room-schema')[0]
+    .replace(/,\n\s*room_id[^\n]*\n\)/g, '\n)')
+    .replace(/,\n\s*is_bot[^\n]*/, '');
+  assert.equal(/is_bot/.test(legacy), false);
+  const db = new D1Shim();
+  db.db.exec(legacy);
+  R.resetRoomSchemaCache();
+  const env = { DB: db, PIN_PEPPER: 'test-pepper', ACTION_COOLDOWN_MS: '0' };
+
+  const old = await newUser(env, '옛계정', 'blacksmith');
+  assert.equal((await all(env, "SELECT name FROM pragma_table_info('users')")).some((c) => c.name === 'is_bot'), false);
+
+  await R.ensureRoomSchema(env);
+  const cols = await all(env, "SELECT name FROM pragma_table_info('users')");
+  assert.equal(cols.filter((c) => c.name === 'is_bot').length, 1);
+  // 기존 계정은 사람으로 남는다.
+  assert.equal((await first(env, 'SELECT is_bot FROM users WHERE id=?', old.user.id)).is_bot, 0);
+
+  // 컬럼이 붙은 뒤에도 봇 채우기가 그대로 동작한다.
+  await R.createRoom(env, old.user, {}, 1000);
+  const filled = await R.fillBots(env, old.user, 1100);
+  assert.equal(filled.filled, 3);
+  assert.equal(filled.room.count, 4);
+  assert.equal((await all(env, 'SELECT id FROM users WHERE is_bot=1')).length, 3);
+
+  // 두 번 돌아도 안전하다.
+  R.resetRoomSchemaCache();
+  await R.ensureRoomSchema(env);
+  assert.equal((await all(env, "SELECT name FROM pragma_table_info('users')")).filter((c) => c.name === 'is_bot').length, 1);
 });
 
 /* ================================================================== HTTP 방 흐름 */
@@ -1931,4 +2120,74 @@ test('환생 준비 중에는 새 직업을 4직업 중복 없이 유지하고, 
   const after = await R.roomPayload(env, party.users[0].user, 2220);
   assert.deepEqual(after.members.map((m) => m.next_job), before.members.map((m) => m.next_job));
   await assert.rejects(() => R.restartRound(env, party.users[1].user, 2300), (e) => e.code === 'not_host');
+});
+
+/* ================================================================== HTTP 봇 채우기 */
+
+test('HTTP: 봇 채우기 — 로그인 필요·방장만, 채운 뒤 바로 시작·환생 투표까지 한 번에', async () => {
+  const env = makeEnv(0);
+  const host = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP봇방장', pin: '1234', job: 'blacksmith' } });
+  const hostBody = await host.json();
+  const mate = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP친구', pin: '1234', job: 'fisher' } });
+  const mateBody = await mate.json();
+
+  assert.equal((await http(env, '/api/rooms/fill-bots', { method: 'POST', body: {} })).status, 401);
+
+  const created = await http(env, '/api/rooms', { method: 'POST', token: hostBody.token, body: {} });
+  const room = (await created.json()).room;
+  await http(env, '/api/rooms/join', { method: 'POST', token: mateBody.token, body: { code: room.code } });
+
+  const denied = await http(env, '/api/rooms/fill-bots', { method: 'POST', token: mateBody.token, body: {} });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json()).error.code, 'not_host');
+
+  const filled = await http(env, '/api/rooms/fill-bots', { method: 'POST', token: hostBody.token, body: {} });
+  assert.equal(filled.status, 200);
+  const filledBody = await filled.json();
+  assert.equal(filledBody.filled, 2);
+  assert.equal(filledBody.room.count, 4);
+  assert.equal(filledBody.room.can_start, true);
+  assert.equal(filledBody.room.members.filter((m) => m.is_bot).length, 2);
+
+  const started = await http(env, '/api/rooms/start', { method: 'POST', token: hostBody.token, body: {} });
+  assert.equal((await started.json()).room.status, 'playing');
+
+  // 사람이 둘이라 봇 2표 + 방장 1표 → 친구 한 명만 찬성하면 통과.
+  const opened = await http(env, '/api/rooms/vote', { method: 'POST', token: hostBody.token, body: {} });
+  const openedBody = await opened.json();
+  assert.equal(openedBody.result, 'counting');
+  assert.equal(openedBody.room.vote.yes, 3);
+  const ballot = await http(env, '/api/rooms/vote/ballot', { method: 'POST', token: mateBody.token, body: { choice: 'yes' } });
+  const ballotBody = await ballot.json();
+  assert.equal(ballotBody.result, 'passed');
+  assert.equal(ballotBody.room.status, 'rebirth_setup');
+
+  const restart = await http(env, '/api/rooms/restart', { method: 'POST', token: hostBody.token, body: {} });
+  const restartBody = await restart.json();
+  assert.equal(restart.status, 200);
+  assert.equal(restartBody.room.status, 'playing');
+  assert.equal(restartBody.round, 2);
+});
+
+test('HTTP: 방장 혼자 봇 3명을 채우면 투표가 열리는 즉시 rebirth_setup으로 넘어간다', async () => {
+  const env = makeEnv(0);
+  const host = await http(env, '/api/register', { method: 'POST', body: { nickname: 'HTTP솔로', pin: '1234', job: 'warrior' } });
+  const hostBody = await host.json();
+  await http(env, '/api/rooms', { method: 'POST', token: hostBody.token, body: {} });
+
+  const filled = await (await http(env, '/api/rooms/fill-bots', { method: 'POST', token: hostBody.token, body: {} })).json();
+  assert.equal(filled.filled, 3);
+  await http(env, '/api/rooms/start', { method: 'POST', token: hostBody.token, body: {} });
+
+  const opened = await (await http(env, '/api/rooms/vote', { method: 'POST', token: hostBody.token, body: {} })).json();
+  assert.equal(opened.result, 'passed');
+  assert.equal(opened.bots_voted, 3);
+  assert.equal(opened.room.status, 'rebirth_setup');
+  assert.equal(opened.room.setup.can_restart, true);
+  assert.equal(opened.room.vote.yes, 4);
+
+  const restarted = await (await http(env, '/api/rooms/restart', { method: 'POST', token: hostBody.token, body: {} })).json();
+  assert.equal(restarted.room.status, 'playing');
+  assert.equal(restarted.round, 2);
+  assert.equal(restarted.room.members.filter((m) => m.is_bot).length, 3);
 });

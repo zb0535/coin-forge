@@ -829,6 +829,9 @@ body[data-job] .hud { border-color: var(--line-soft); }
 .room-slot.filled { background: var(--panel-hi); border-color: var(--line-soft); }
 .room-slot.me { border-color: var(--gold); }
 .room-slot .slot-host { color: var(--gold); font-size: 10px; }
+.room-slot .slot-tags { display: flex; align-items: center; gap: 4px; }
+.room-slot .slot-bot { color: #8fb8e8; font-size: 10px; }
+.room-slot.bot { border-color: #3d5f80; }
 .room-slot.empty-slot .slot-nick { color: var(--faint); font-size: 12px; }
 
 /* ── 환생 준비 ── */

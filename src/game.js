@@ -261,7 +261,7 @@ export async function onlineUsers(env, now, roomId = null) {
   const scope = onlineScope(roomId);
   const rows = await all(
     env,
-    `SELECT nickname, job, coins, last_active FROM users WHERE last_active >= ? AND ${scope.sql} ` +
+    `SELECT nickname, job, coins, last_active, is_bot FROM users WHERE last_active >= ? AND ${scope.sql} ` +
       'ORDER BY last_active DESC LIMIT 30',
     now - ONLINE_WINDOW_MS,
     ...scope.params,
@@ -272,6 +272,7 @@ export async function onlineUsers(env, now, roomId = null) {
     job_name: JOBS[r.job].name,
     job_icon: JOBS[r.job].icon,
     coins: r.coins,
+    is_bot: Number(r.is_bot || 0) === 1,
     last_seen: Math.round((now - r.last_active) / 100) / 10,
   }));
 }
@@ -1419,12 +1420,12 @@ export async function rankings(env, now, roomId = null) {
   const [coinRows, enhanceRows, online] = await Promise.all([
     all(
       env,
-      `SELECT u.nickname, u.job, u.coins FROM users u WHERE ${scope.sql} ORDER BY u.coins DESC, u.id ASC LIMIT 20`,
+      `SELECT u.nickname, u.job, u.coins, u.is_bot FROM users u WHERE ${scope.sql} ORDER BY u.coins DESC, u.id ASC LIMIT 20`,
       ...scope.params,
     ),
     all(
       env,
-      'SELECT u.nickname, u.job, SUM(t.level) AS score, COUNT(t.id) AS tools ' +
+      'SELECT u.nickname, u.job, u.is_bot, SUM(t.level) AS score, COUNT(t.id) AS tools ' +
         `FROM users u JOIN tools t ON t.owner_id = u.id AND t.listed = 0 WHERE ${scope.sql} ` +
         'GROUP BY u.id ORDER BY score DESC, u.coins DESC LIMIT 20',
       ...scope.params,
@@ -1437,6 +1438,7 @@ export async function rankings(env, now, roomId = null) {
     job: r.job,
     job_name: JOBS[r.job].name,
     job_icon: JOBS[r.job].icon,
+    is_bot: Number(r.is_bot || 0) === 1,
     value,
   });
   return {
